@@ -9,7 +9,9 @@
 
 import { spawn } from "node:child_process"
 import { readFileSync } from "node:fs"
+import path from "node:path"
 import { createInterface } from "node:readline"
+import { fileURLToPath } from "node:url"
 import { findCodex } from "./codex-bin.mjs"
 
 let [thread, rawText] = process.argv.slice(2)
@@ -29,7 +31,8 @@ const key = process.env.BENCH_RUN_KEY
 const model = process.env.BENCH_MODEL || undefined
 // And how hard it thinks (minimal … xhigh), if picked.
 const effort = process.env.BENCH_EFFORT || undefined
-// Where its context compacts by itself, if the user set one (lib/context.ts).
+// Where its context compacts by itself, and its explicit context window, if set (lib/context.ts).
+const contextWindow = /^\d+$/.test(process.env.BENCH_CONTEXT_WINDOW ?? "") ? process.env.BENCH_CONTEXT_WINDOW : undefined
 const compactAt = /^\d+$/.test(process.env.BENCH_COMPACT_WINDOW ?? "") ? process.env.BENCH_COMPACT_WINDOW : undefined
 const STEER_EVERY_MS = 2500
 // "/compact" from the room (lib/summon.ts compactSession) isn't a message:
@@ -52,24 +55,41 @@ if (!bin) {
   process.exit(127)
 }
 
-// Same as codex-wake.sh: the bench bridge is told the thread id, and its tools
-// need no clicking since nobody is there.
+// Same as codex-wake.sh: always supply bench MCP's command/args alongside its
+// env overrides so waking Codex works even before register-mcp.sh has been run
+// (passing only mcp_servers.bench.env.* without command makes codex exit with
+// "Error: invalid transport in mcp_servers.bench").
+const mcpScript = path.join(path.dirname(fileURLToPath(import.meta.url)), "bench-mcp.mjs")
 const serverArgs = [
   "app-server",
   "-c",
-  `mcp_servers.bench.env.BENCH_UUID="${thread}"`,
+  `mcp_servers.bench.command=${JSON.stringify(process.execPath)}`,
   "-c",
-  `mcp_servers.bench.env.BENCH_URL="${room}"`,
+  `mcp_servers.bench.args=${JSON.stringify([mcpScript, "--agent", "codex"])}`,
+  "-c",
+  "mcp_servers.bench.tool_timeout_sec=600",
+  "-c",
+  `mcp_servers.bench.env.BENCH_UUID=${JSON.stringify(thread)}`,
+  "-c",
+  `mcp_servers.bench.env.BENCH_URL=${JSON.stringify(room)}`,
   "-c",
   'mcp_servers.bench.default_tools_approval_mode="approve"',
+  ...(contextWindow ? ["-c", `model_context_window=${contextWindow}`] : []),
   ...(compactAt ? ["-c", `model_auto_compact_token_limit=${compactAt}`] : []),
 ]
 const server =
   process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)
-    ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", bin, ...serverArgs], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
+    ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", bin, ...serverArgs], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
     : /\.(m?js|cjs)$/i.test(bin)
-      ? spawn(process.execPath, [bin, ...serverArgs], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
-      : spawn(bin, serverArgs, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
+      ? spawn(process.execPath, [bin, ...serverArgs], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
+      : spawn(bin, serverArgs, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
+
+let stderrTail = ""
+server.stderr?.on("data", (chunk) => {
+  const s = chunk.toString("utf8")
+  process.stderr.write(s)
+  stderrTail = (stderrTail + s).slice(-2000)
+})
 
 let nextId = 1
 const waiting = new Map()
@@ -244,11 +264,11 @@ async function roomPermit(body, timeoutMs) {
 }
 
 async function fullNow() {
-  if (!key) return false
+  if (!key) return process.env.BENCH_FULL === "1"
   try {
     return (await roomPermit({ action: "mode" }, 5000)).full === true
   } catch {
-    return false
+    return process.env.BENCH_FULL === "1"
   }
 }
 
@@ -342,9 +362,16 @@ server.on("error", (error) => {
 })
 server.on("exit", (code) => {
   if (!finished) {
-    for (const { reject } of waiting.values()) reject(new Error(`codex app-server 退出了（${code}）`))
+    const detail = stderrTail
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-4)
+      .join(" | ")
+      .slice(0, 400)
+    const msg = detail ? `codex app-server 退出了（${code}）：${detail}` : `codex app-server 退出了（${code}）`
+    for (const { reject } of waiting.values()) reject(new Error(msg))
     waiting.clear()
-    const msg = `codex app-server 退出了（${code}）`
     if (!failed && code !== 0) out({ type: "turn.failed", error: { message: msg } })
     console.error(msg)
     finish(code || 1)

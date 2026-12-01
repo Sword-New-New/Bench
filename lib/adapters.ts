@@ -127,7 +127,14 @@ export function installed(command: string) {
   const bin = first?.[1] ?? first?.[2] ?? first?.[3]
   if (!bin) return false
   const expanded = bin.replace(/^~(?=[\\/])/, os.homedir())
-  if (/[\\/]/.test(expanded)) return executable(path.resolve(process.cwd(), expanded))
+  if (/[\\/]/.test(expanded)) {
+    const resolved = path.resolve(process.cwd(), expanded)
+    if (!executable(resolved)) return false
+    // Wrapper scripts in scripts/ exist in the repo even when the underlying CLI
+    // isn't installed on this machine.
+    if (path.basename(resolved) === "agy-wake.sh") return whereIs("agy") !== null
+    return true
+  }
   const names = commandNames(expanded)
   return summonPath()
     .split(pathDelimiter())

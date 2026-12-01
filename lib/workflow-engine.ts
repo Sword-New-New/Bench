@@ -13,6 +13,7 @@ import { cancelWorkflowJob, enqueueWorkflowJob, type WorkflowJob } from "@/lib/s
 import type { Workflow, WorkflowRun, WorkflowRunNode, WorkflowRunStage, WorkflowStage } from "@/lib/types"
 import { findWorkflow, listWorkflows } from "@/lib/workflows"
 import { workflowStages } from "@/lib/workflow-shared"
+import { recomputeStage } from "@/lib/workflow-state"
 
 type WorkflowRunner = {
   enqueue: (job: WorkflowJob) => void
@@ -98,11 +99,15 @@ function saveAndNotify(run: WorkflowRun) {
   inProject(run.projectId, () => roomChanged())
 }
 
-function resolveSeat(projectId: string, seatName: string) {
+type WorkflowSeatRef = Pick<WorkflowRunNode, "seatId" | "seatName">
+
+function resolveSeat(projectId: string, ref: WorkflowSeatRef) {
   return inProject(projectId, () => {
-    const found = snapshot().agents.find((a) => a.name === seatName && !a.demo)
-    if (!found) return null
-    return agentState(found.id)
+    if (ref.seatId !== undefined) {
+      const seat = agentState(ref.seatId)
+      return seat?.demo ? undefined : seat
+    }
+    return snapshot().agents.find((seat) => !seat.demo && seat.name === ref.seatName)
   })
 }
 
@@ -114,10 +119,11 @@ function dispatchNode(runId: string, stageIndex: number, nodeId: string, extraNo
   const node = stage?.nodes.find((n) => n.id === nodeId)
   if (!stage || !node) return
 
-  const seat = resolveSeat(run.projectId, node.seatName)
+  // Only older nodes without a binding need a one-time lookup by their saved name.
+  const seat = resolveSeat(run.projectId, node)
   if (!seat) {
     node.status = "failed"
-    node.error = `${node.seatName} 未入座`
+    node.error = `${node.seatName} 的席位已离开或未入座，请为这个节点换人`
     node.endedAt = Date.now()
     recomputeStage(run, stageIndex)
     saveAndNotify(run)
@@ -125,6 +131,7 @@ function dispatchNode(runId: string, stageIndex: number, nodeId: string, extraNo
   }
 
   node.seatId = seat.id
+  node.seatName = seat.name
   node.status = "running"
   node.error = undefined
   node.attempt += 1
@@ -188,37 +195,6 @@ function dispatchStage(runId: string, stageIndex: number, onlyUnfinished = false
   for (const node of targets) {
     dispatchNode(runId, stageIndex, node.id)
   }
-}
-
-function recomputeStage(run: WorkflowRun, stageIndex: number): "advance" | "stay" {
-  const stage = run.stages[stageIndex]
-  if (!stage) return "stay"
-  if (run.status === "paused" || run.status === "stopped") return "stay"
-
-  const states = stage.nodes.map((n) => n.status)
-  if (states.some((s) => s === "running" || s === "waiting_help")) {
-    run.status = "running"
-    return "stay"
-  }
-  if (states.some((s) => s === "failed")) {
-    run.status = "failed"
-    return "stay"
-  }
-  if (states.some((s) => s === "stopped" || s === "idle")) {
-    return "stay"
-  }
-  // All nodes in this stage are `done` (Fan-in complete!).
-  if (stage.gate && stage.gateStatus !== "approved") {
-    stage.gateStatus = "pending"
-    run.status = "waiting_gate"
-    return "stay"
-  }
-  if (stageIndex + 1 < run.stages.length) {
-    return "advance"
-  }
-  run.status = "done"
-  run.endedAt = Date.now()
-  return "stay"
 }
 
 function onNodeFinished(
@@ -419,7 +395,7 @@ export function replaceWorkflowNodeSeat(
   runId: string,
   stageIndex: number,
   nodeId: string,
-  seatName: string,
+  target: WorkflowSeatRef | string,
   note?: string,
 ): WorkflowRun {
   const run = dbGetWorkflowRun(runId)
@@ -428,8 +404,9 @@ export function replaceWorkflowNodeSeat(
   const stage = run.stages[stageIndex]
   const node = stage?.nodes.find((n) => n.id === nodeId)
   if (!stage || !node) throw new ApiError(404, "没有找到这个节点")
-  const seat = resolveSeat(projectId, seatName.trim())
-  if (!seat) throw new ApiError(400, `${seatName} 尚未入座`)
+  const ref = typeof target === "string" ? { seatName: target.trim() } : target
+  const seat = resolveSeat(projectId, ref)
+  if (!seat) throw new ApiError(400, `${ref.seatName || "所选席位"} 尚未入座，请重新选择`)
 
   if (node.status === "running" && node.seatId) {
     activeRunner.cancel(projectId, node.seatId, jobIdOf(run.id, stageIndex, node.id, node.attempt))
@@ -525,13 +502,15 @@ export function workflowRunAction(input: unknown) {
     }
   }
   if (action === "replace") {
+    const seatId = asString(body.seatId)
+    if (body.seatId !== undefined && !seatId) throw new ApiError(400, "seatId 要填有效的席位 ID")
     return {
       run: replaceWorkflowNodeSeat(
         pid,
         runId,
         Number(body.stageIndex ?? 0),
         asString(body.nodeId) ?? "",
-        asString(body.seatName) ?? "",
+        { seatId, seatName: asString(body.seatName) ?? "" },
         asString(body.note),
       ),
     }

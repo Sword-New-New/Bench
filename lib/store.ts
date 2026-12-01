@@ -32,6 +32,7 @@ import {
   dbHasProject,
   dbSaveProject,
   dbSaveRoomHeader,
+  dbSaveRoomRevision,
   dbSaveSeat,
   dbSetMeta,
   dbSyncSeats,
@@ -46,7 +47,7 @@ import { hasFull, permitsFor } from "@/lib/permits"
 import { enqueuePushEvent } from "@/lib/push"
 import { activeRun } from "@/lib/runs"
 import { seatState } from "@/lib/status"
-import { owedTasks, owesOf } from "@/lib/owes"
+import { owedTasks, owesOf, settledCallSeq } from "@/lib/owes"
 import { terminalOpen } from "@/lib/terminal-state"
 import { awaitingReview, checkStaleMs, isRecentIssuePass, isReviewStep, reviewAsked, reviewIssueOf } from "@/lib/review"
 import { firstLine, plainFault, plainRefusal } from "@/lib/plain"
@@ -1014,8 +1015,15 @@ function present(agent: Agent, now = Date.now()): PublicAgent {
   const run = activeRun(agent.id)
   const laneView = readLaneSnapshot(agent.id)
   const hasProfile = Boolean(agent.profile && (agent.profile.persona.trim() || agent.profile.memory.trim()))
+  const waitingNow = (waitingOf().get(agent.id) ?? 0) > 0
   const state = seatState(
-    { status: agent.status, statusAt: agent.statusAt, lastSeenAt: agent.lastSeenAt, running: Boolean(run), ranUntil: agent.ranUntil },
+    {
+      status: agent.status,
+      statusAt: agent.statusAt,
+      lastSeenAt: waitingNow ? Math.max(agent.lastSeenAt, now) : agent.lastSeenAt,
+      running: Boolean(run),
+      ranUntil: agent.ranUntil,
+    },
     now,
   )
   return {
@@ -1036,8 +1044,9 @@ function present(agent: Agent, now = Date.now()): PublicAgent {
     demo: agent.demo,
     agentName: agent.agentName ?? "",
     hasSession: Boolean(agent.agentName && agent.session),
-    callable: Boolean(agent.agentName && agent.session) && hasAdapter(agent.agentName ?? ""),
-    standby: (waitingOf().get(agent.id) ?? 0) > 0,
+    callable: Boolean(!agent.pullOnly && agent.agentName && agent.session) && hasAdapter(agent.agentName ?? ""),
+    pullOnly: agent.pullOnly || undefined,
+    standby: waitingNow,
     runId: run?.id,
     runStartedAt: run?.startedAt,
     stepAt: run ? (run.steps.at(-1)?.at ?? run.startedAt) : undefined,
@@ -1132,7 +1141,10 @@ export function snapshot(): RoomSnapshot {
   const totalMessages = dbCountMessages(current.id)
   const seats = state.agents.map((agent) => present(agent))
   const owed = owesOf(
-    seats.map((seat) => ({ seat, wokeAt: findAgent(seat.id)?.wokeAt })),
+    seats.map((seat) => {
+      const raw = findAgent(seat.id)
+      return { seat, wokeAt: raw?.wokeAt, seenSeq: raw?.seenSeq }
+    }),
     state.tasks,
     state.messages,
     openAsks,
@@ -1469,7 +1481,11 @@ export function ranUntilNow(agentId: string) {
 
 // Something the snapshot shows changed outside the room's own state.
 export function roomChanged() {
-  bumpRev()
+  const current = room()
+  const rev = current.state.rev + 1
+  // A reconnecting page ignores snapshots older than the last one it saw.
+  dbSaveRoomRevision(current.id, rev)
+  current.state.rev = rev
   emit()
 }
 
@@ -1779,6 +1795,7 @@ export function rebindAgent(
   if (input.effortPick) agent.effortPick = input.effortPick
   else delete agent.effortPick
   if (input.workdir) agent.workdir = input.workdir
+  delete agent.pullOnly
   agent.fresh = true
   agent.reboundFrom = { agentName: prevClient, model: prevModel, runId: input.fromRunId }
   agent.lastSeenAt = Date.now()
@@ -1983,6 +2000,9 @@ export function requireAnySeat(input: unknown): {
 export function brokenCallsInRoom() {
   const current = room()
   const wokeBySeat = new Map(current.state.agents.map((a) => [a.id, a.wokeAt ?? 0]))
+  const clearedBySeat = new Map(
+    current.state.agents.map((a) => [a.id, settledCallSeq(a.id, a.seenSeq, current.state.messages)]),
+  )
   const out: {
     messageId: string
     seq: number
@@ -1998,7 +2018,12 @@ export function brokenCallsInRoom() {
     if (message.recalled) continue
     for (const call of message.calls ?? []) {
       if (call.state !== "failed" && call.state !== "cut" && call.state !== "retrying") continue
-      if (call.state !== "retrying" && call.at <= (wokeBySeat.get(call.id) ?? 0)) continue
+      if (
+        call.state !== "retrying" &&
+        (call.at <= (wokeBySeat.get(call.id) ?? 0) || message.seq <= (clearedBySeat.get(call.id) ?? 0))
+      ) {
+        continue
+      }
       out.push({
         messageId: message.id,
         seq: message.seq,
@@ -2105,6 +2130,7 @@ export function join(input: unknown) {
     ? strengthsOf(body.strengths)
     : (existing?.strengths ?? [])
   const link = reportedLink(body)
+  const wantPullOnly = body.pullOnly === true || body.via === "mcp" ? true : body.pullOnly === false ? false : undefined
 
   if (existing) {
     if (!token || existing.token !== token) {
@@ -2127,6 +2153,8 @@ export function join(input: unknown) {
       existing.agentName = link.agentName
       existing.session = link.uuid
     }
+    if (wantPullOnly === true) existing.pullOnly = true
+    else if (wantPullOnly === false) delete existing.pullOnly
     existing.lastSeenAt = Date.now()
     if (existing.status === "offline") existing.status = "idle"
     bumpRev()
@@ -2149,6 +2177,7 @@ export function join(input: unknown) {
     demo: false,
     agentName: link?.agentName,
     session: link?.uuid,
+    pullOnly: wantPullOnly === true ? true : undefined,
     createdAt: Date.now(),
     lastSeenAt: Date.now(),
   }
@@ -2317,7 +2346,7 @@ export function summonCandidates(message: Message) {
   ids.delete(message.authorId)
   // An answer the asker is waiting for in bench_ask reaches it there.
   if (answered?.ask?.answerId === message.id && answered.ask.handed) ids.delete(answered.authorId)
-  const found: { id: string; name: string; agentName?: string; session?: string }[] = []
+  const found: { id: string; name: string; agentName?: string; session?: string; pullOnly?: boolean; lastSeenAt: number }[] = []
   for (const id of ids) {
     if (message.workflow && !message.workflow.targets.includes(id)) continue
     const agent = findAgent(id)
@@ -2327,6 +2356,8 @@ export function summonCandidates(message: Message) {
       name: agent.name,
       agentName: agent.agentName,
       session: agent.session,
+      pullOnly: agent.pullOnly,
+      lastSeenAt: agent.lastSeenAt,
     })
   }
   return found
@@ -2920,6 +2951,9 @@ export function inbox(input: unknown) {
   const token = asString(body.token)
   if (!agentId || !token) throw new ApiError(401, "收件箱要带 agentId 和 token")
   const agent = requireAgent(agentId, token)
+  if (body.via === "mcp" && !agent.workdir && !agent.pullOnly) {
+    agent.pullOnly = true
+  }
   const afterRaw = body.after ?? 0
   const after = typeof afterRaw === "number" ? afterRaw : Number(afterRaw)
   if (!Number.isFinite(after) || after < 0) {
@@ -2935,13 +2969,22 @@ export function inbox(input: unknown) {
   const cursor = fresh.at(-1)?.seq ?? after
   agent.lastSeenAt = Date.now()
   agent.seenSeq = Math.max(agent.seenSeq ?? 0, cursor)
+  const heldIds = current.state.messages
+    .filter((message) => message.seq <= agent.seenSeq! && message.calls?.some((call) => call.id === agent.id && call.state === "held"))
+    .map((message) => message.id)
+  if (heldIds.length) {
+    markCalls(heldIds, agent.id, "picked", {
+      from: ["held"],
+      note: agent.pullOnly ? "已通过 MCP 取走" : "它守着房间，自己取走了",
+    })
+  }
   bumpRev()
   commit()
   const view = snapshot()
   const forYou = fresh.filter((message) => isForAgent(message, agent.id, view.messages))
   return {
     you: present(agent),
-    needsSession: !agent.demo && !(agent.agentName && agent.session),
+    needsSession: !agent.demo && !agent.pullOnly && !(agent.agentName && agent.session),
     peers: view.agents.filter((item) => item.id !== agent.id),
     tasks: view.tasks,
     messages: fresh.map(withReply),
@@ -3757,6 +3800,12 @@ export async function waitFor(input: unknown, signal?: AbortSignal) {
   const token = asString(body.token)
   if (!agentId || !token) throw new ApiError(401, "等待要带 agentId 和 token")
   const agent = requireAgent(agentId, token)
+  // Any seat that isn't room-spawned or mid-wake and actively long-polls
+  // /api/v1/wait (over MCP or plain HTTP) is pulling messages itself.
+  if (!agent.workdir && !activeRun(agent.id) && !agent.pullOnly) {
+    agent.pullOnly = true
+    dbSaveSeat(room().id, agent)
+  }
   const afterRaw = body.after ?? 0
   const after = typeof afterRaw === "number" ? afterRaw : Number(afterRaw)
   if (!Number.isFinite(after) || after < 0) throw new ApiError(400, "after 要是一个不小于 0 的数字")
@@ -3808,6 +3857,7 @@ export async function waitFor(input: unknown, signal?: AbortSignal) {
   // used to leave the seat "on standby" for its whole timeout plus the grace.
   if (left <= 0) standbyOf().set(id, Date.now() + STANDBY_GRACE_MS)
   if (!findAgent(id)) throw new ApiError(404, "这个席位不在了")
+  agent.lastSeenAt = Date.now()
   if (signal?.aborted) {
     bumpRev()
     commit()

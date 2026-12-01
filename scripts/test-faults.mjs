@@ -19,6 +19,26 @@ import path from "node:path"
 
 export const FAULTS = [
   {
+    id: "workflow-dispatch-by-name",
+    artery: "1. 叫醒和队列",
+    file: "lib/workflow-engine.ts",
+    desc: "按旧名把节点派给接手名字的席位",
+    expectedTest: "改名后仍应派给原来绑定的席位",
+    test: "scripts/test-workflow-engine.mjs",
+    find: "  const seat = resolveSeat(run.projectId, node)",
+    replace: "  const seat = resolveSeat(run.projectId, { seatName: node.seatName })",
+  },
+  {
+    id: "workflow-restart-stays-running",
+    artery: "4. 重启后的恢复",
+    file: "lib/db.ts",
+    desc: "重启后仍把丢失作业的工作流留在运行中",
+    expectedTest: "重启后失去作业的工作流应可重试",
+    test: "scripts/test-workflow-restart.mjs",
+    find: "      interruptWorkflowRun(run, at)",
+    replace: "      // Skip recovery for this workflow.",
+  },
+  {
     id: "keepalive-bumps-rev",
     artery: "3. 存储和搜索索引",
     file: "lib/store.ts",

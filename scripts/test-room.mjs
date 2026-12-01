@@ -3690,6 +3690,9 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const execSubTest = promisify(execFile)
     const pathSub = await import("node:path")
     const keyPath = process.env.BENCH_KEY_FILE || `${process.cwd()}/data/human-key`
+    for (const script of ["test-workflows.mjs", "test-workflow-engine.mjs", "test-workflow-restart.mjs"]) {
+      await execSubTest(process.execPath, [pathSub.join(process.cwd(), "scripts", script)])
+    }
     await execSubTest(process.execPath, [pathSub.join(process.cwd(), "scripts/test-continue.mjs")], {
       cwd: process.cwd(),
       env: { ...process.env },

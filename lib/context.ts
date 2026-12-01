@@ -67,19 +67,52 @@ export function checkPct(value: unknown): number | null | undefined {
 type Picks = { windowPick?: number; compactPct?: number; modelPick?: string }
 
 // The model's own window, before any pick: from its record, else (a session
-// not run yet) from the model picked for it.
+// not run yet, or after a model switch before the next turn) from the model
+// picked for it.
+function codexCatalogWindow(model: string): number | null {
+  if (!model) return null
+  try {
+    const file = path.join(os.homedir(), ".codex", "models_cache.json")
+    if (!existsSync(file)) return null
+    const data = JSON.parse(readFileSync(file, "utf8")) as unknown
+    const list = Array.isArray(data) ? data : Array.isArray((data as Json)?.models) ? ((data as Json).models as Json[]) : []
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue
+      const entry = item as Json
+      if (entry.slug === model || entry.id === model) {
+        const cw = num(entry.context_window)
+        if (!cw) return null
+        const pct = num(entry.effective_context_window_percent)
+        return pct > 0 && pct <= 100 ? Math.round((cw * pct) / 100) : cw
+      }
+    }
+  } catch {}
+  return null
+}
+
 function modelWindow(kind: string | undefined, session: string | undefined, picks: Picks) {
   const raw = recordContext(kind, session)
   if (kind === "claude") return claudeModelWindow(raw?.model ?? picks.modelPick ?? "")
-  return raw?.window ?? null
+  if (kind === "codex" && picks.modelPick && picks.modelPick !== raw?.model) {
+    const picked = codexCatalogWindow(picks.modelPick)
+    if (picked) return picked
+  }
+  return raw?.window ?? (kind === "codex" && picks.modelPick ? codexCatalogWindow(picks.modelPick) : null)
 }
 
 // Where the seat compacts, from its picks; null keeps the client's own.
-// Claude Code won't go under 100K.
+// Claude Code won't go under 100K and cannot exceed the model's own window.
+// Codex accepts model_context_window alongside model_auto_compact_token_limit,
+// so an explicit windowPick sets its target window directly.
 export function compactPoint(kind: string | undefined, session: string | undefined, picks: Picks): number | null {
   if (!picks.windowPick && !picks.compactPct) return null
   const full = modelWindow(kind, session, picks)
-  const window = picks.windowPick ? Math.min(picks.windowPick, full ?? picks.windowPick) : full
+  const window =
+    kind === "codex" && picks.windowPick
+      ? picks.windowPick
+      : picks.windowPick
+        ? Math.min(picks.windowPick, full ?? picks.windowPick)
+        : full
   if (!window) return null
   const point = Math.round((window * (picks.compactPct ?? 100)) / 100)
   return kind === "claude" ? Math.max(WINDOW_MIN, point) : point
@@ -140,10 +173,16 @@ function scan<T>(file: string, read: (lines: string[]) => T | null): T | null {
   }
 }
 
-// What a wake (or the page's terminal) is handed: where to compact, in tokens.
+// What a wake (or the page's terminal) is handed: where to compact, and for
+// Codex an explicit window override when picked.
 export function compactEnv(agent: Picks & { agentName?: string; session?: string }): Record<string, string> {
+  const env: Record<string, string> = {}
+  if (agent.agentName === "codex" && agent.windowPick) {
+    env.BENCH_CONTEXT_WINDOW = String(agent.windowPick)
+  }
   const point = compactPoint(agent.agentName, agent.session, agent)
-  return point ? { BENCH_COMPACT_WINDOW: String(point) } : {}
+  if (point) env.BENCH_COMPACT_WINDOW = String(point)
+  return env
 }
 
 // ---- Claude Code ----
@@ -337,7 +376,12 @@ export function sessionRecord(kind: string | undefined, session: string | undefi
 export function seatContext(kind: string | undefined, session: string | undefined, picks: Picks = {}): SeatContext | null {
   const value = recordContext(kind, session)
   if (!value || (!picks.windowPick && !picks.compactPct)) return value
-  const window = picks.windowPick ? Math.min(picks.windowPick, value.window) : value.window
+  const window =
+    kind === "codex" && picks.windowPick
+      ? picks.windowPick
+      : picks.windowPick
+        ? Math.min(picks.windowPick, value.window)
+        : value.window
   const percent = value.tokens === null ? null : Math.min(100, Math.round((value.tokens / window) * 100))
   return { ...value, window, percent, compactAt: compactPoint(kind, session, picks) ?? value.compactAt }
 }

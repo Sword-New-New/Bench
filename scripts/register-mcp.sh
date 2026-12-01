@@ -42,7 +42,7 @@ fi
 if [[ $force -eq 0 && "$kind" != "" ]]; then
   configs=(
     "$HOME/.claude.json" "${CODEX_HOME:-$HOME/.codex}/config.toml" "$HOME/.cursor/mcp.json"
-    "$HOME/.gemini/settings.json" "$HOME/.gemini/antigravity/mcp_config.json"
+    "$HOME/.gemini/settings.json" "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json"
     "${DSH_HOME:-$HOME/.dsh}/profiles/web/cordis.patch.yml" "${DSH_HOME:-$HOME/.dsh}/profiles/headless/cordis.patch.yml"
     "$HOME/.qoder/settings.json" "$HOME/.codebuddy/.mcp.json" "$HOME/.workbuddy/mcp.json" "$HOME/.qwen/settings.json"
     "$HOME/.kimi-code/mcp.json" "$HOME/.kiro/settings/mcp.json" "${COPILOT_HOME:-$HOME/.copilot}/mcp-config.json"
@@ -245,9 +245,18 @@ case "$kind" in
     ;;
   antigravity)
     bin="$(command -v agy || echo "$HOME/.local/bin/agy")"
-    [[ -x "$bin" ]] || { echo "找不到 agy 可执行文件" >&2; exit 1; }
-    guard_json_and_backup "$HOME/.gemini/antigravity/mcp_config.json"
-    "$bin" mcp add bench "$node" "$script" --agent antigravity
+    # Antigravity 2.0 reads ~/.gemini/config/mcp_config.json; older builds read ~/.gemini/antigravity/mcp_config.json.
+    if [[ -d "$HOME/.gemini/config" || -f "$HOME/.gemini/config/mcp_config.json" ]]; then
+      agy_cfg="$HOME/.gemini/config/mcp_config.json"
+    else
+      agy_cfg="$HOME/.gemini/antigravity/mcp_config.json"
+    fi
+    if [[ -x "$bin" ]]; then
+      guard_json_and_backup "$agy_cfg"
+      "$bin" mcp add bench "$node" "$script" --agent antigravity
+    else
+      merge_json "$agy_cfg"
+    fi
     ;;
   cursor)
     # Cursor reads ~/.cursor/mcp.json; use merge_json so comments/bad JSON stop safely and backup runs first.

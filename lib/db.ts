@@ -3,6 +3,7 @@ import path from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 
 import type { Message, Run, RunStep, SeatBinding, SeatProfile, Task, Workflow, WorkflowRun } from "@/lib/types"
+import { interruptWorkflowRun } from "@/lib/workflow-state"
 
 // Central SQLite store (WAL + FTS5) replacing whole-file JSON rewrites and
 // hard array caps (400 messages / 200 tasks / 80 runs). Uses Node 24's built-in
@@ -643,6 +644,10 @@ export function dbHasProject(projectId: string) {
   return Boolean(stmt(`SELECT 1 FROM projects WHERE id = ?`).get(projectId))
 }
 
+export function dbSaveRoomRevision(projectId: string, rev: number) {
+  stmt("UPDATE projects SET rev = ? WHERE id = ?").run(rev, projectId)
+}
+
 export function dbSaveRoomHeader(
   projectId: string,
   state: { rev: number; seq: number; summary?: unknown; summarySkipSeq?: number; relayClosed?: boolean },
@@ -1127,10 +1132,16 @@ export function dbListRuns(agentId: string, purpose: Run["purpose"], limit = 200
 }
 
 export function dbMarkColdRunningInterrupted(): void {
-  const rows = stmt("SELECT id, data_json FROM runs WHERE state = 'running'").all()
-  if (rows.length === 0) return
   inTransaction(() => {
     const at = Date.now()
+    // Queued workflow jobs have no CLI run yet. Both kinds lose their callbacks on restart.
+    const workflows = stmt("SELECT data_json FROM workflow_runs WHERE status IN ('running', 'waiting_help')").all()
+    for (const row of workflows) {
+      const run = JSON.parse(String(row.data_json)) as WorkflowRun
+      interruptWorkflowRun(run, at)
+      dbSaveWorkflowRun(run)
+    }
+    const rows = stmt("SELECT id, data_json FROM runs WHERE state = 'running'").all()
     for (const row of rows) {
       const run = hydrateRun(row, true)
       if (!run) continue

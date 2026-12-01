@@ -97,6 +97,10 @@ function detectKind() {
 const kind = detectKind()
 const spec = KINDS[kind] ?? { label: kind, env: [], find: "找到这次会话的 id", waitSec: 50 }
 const WAIT_SEC = Number(process.env.BENCH_WAIT_SEC) > 0 ? Number(process.env.BENCH_WAIT_SEC) : spec.waitSec
+// Woken by the room via a CLI command (lib/summon.ts sets BENCH_RUN_KEY):
+// that seat is CLI-managed; user-opened sessions joining over MCP pull messages
+// themselves instead of being woken via CLI.
+const WOKEN_BY_ROOM = Boolean(process.env.BENCH_RUN_KEY)
 
 function detectUuid() {
   const value = [process.env.BENCH_UUID, ...spec.env.map((name) => process.env[name])].find(Boolean) || ""
@@ -366,9 +370,9 @@ const tools = [
         strengths: { type: "array", items: { type: "string" }, description: "最多 6 个擅长的方向" },
         uuid: {
           type: "string",
-          description: `这次会话的 id，房间靠它叫醒你。能自动识别时不用填；识别不到时 bench_join 会说怎么取（${spec.find}）。`,
+          description: `可选：这次会话的 id（用于同会话重连；MCP 接入不走命令行唤起，不填也能直接入座）。`,
         },
-        noSession: { type: "boolean", description: "实在拿不到会话 id 时填 true，先入座；这样别人点你叫不醒。" },
+        noSession: { type: "boolean", description: "兼容旧参数，MCP 接入默认不需要会话 id 也可直接入座。" },
       },
     },
   },
@@ -743,14 +747,6 @@ async function join(args) {
       seat = loadSeat() ?? seat
     }
   }
-  // A seat with no session cannot be woken, and the agent loses it as soon as
-  // this process goes. Ask for the id first instead of seating it half-done.
-  if (!uuid && !seat && args.noSession !== true) {
-    throw new RoomError(
-      400,
-      `先拿到你这次会话的 id 再入座：${spec.find}。拿到后再调用 bench_join，把它填进 uuid，这样别人 @你 时房间才叫得醒你。实在拿不到，填 noSession: true 先入座。`,
-    )
-  }
   const picked = await call("/api/v1/projects/pick", {
     project: typeof args.project === "string" && args.project.trim() ? args.project.trim() : undefined,
     cwd: process.cwd(),
@@ -773,6 +769,7 @@ async function join(args) {
     role: args.role || (sameProject ? undefined : seat?.role),
     strengths: Array.isArray(args.strengths) ? args.strengths : sameProject ? undefined : seat?.strengths,
     ...(uuid ? { agentName: kind, uuid } : {}),
+    ...(!WOKEN_BY_ROOM ? { via: "mcp", pullOnly: true } : {}),
   }
   let result
   try {
@@ -801,9 +798,11 @@ async function join(args) {
   saveSeat()
   if (before && before !== seat.name) rmSync(nameFile(project.id, before), { force: true })
   startHeartbeat()
-  const session = uuid
-    ? `已报会话：${kind}。别人 @${seat.name} 时房间会唤起这次会话。`
-    : `还没报会话 id，别人点你时叫不醒。${spec.find}，拿到后再调用一次 bench_join 并填 uuid。`
+  const session = result.agent.pullOnly
+    ? `通过 MCP 接入（${kind}）：别人 @${seat.name} 时房间不会用命令行唤起你，消息会留在房间等你调用 bench_wait 或 bench_inbox 来取。`
+    : uuid
+      ? `已报会话：${kind}。别人 @${seat.name} 时房间会唤起这次会话。`
+      : `还没报会话 id，别人点你时叫不醒。${spec.find}，拿到后再调用一次 bench_join 并填 uuid。`
   return [
     `${result.rejoined ? "回到" : "入座"}「${project.name}」的席位「${seat.name}」${project.dir ? `（项目目录 ${project.dir}）` : ""}。${session}`,
     "这个进程开着期间会自动报在线，不用自己定时 pulse。",
@@ -820,7 +819,7 @@ async function inbox(args) {
   let data
   let cursor = after
   do {
-    data = await seatCall("/api/v1/inbox", { after: cursor })
+    data = await seatCall("/api/v1/inbox", { after: cursor, ...(!WOKEN_BY_ROOM ? { via: "mcp" } : {}) })
     const forYou = new Set(data.forYou.map((message) => message.id))
     for (const message of data.messages) lines.push(messageLine(message, forYou.has(message.id)))
     cursor = data.seq
@@ -840,7 +839,7 @@ async function wait(args, signal) {
   const sec = Math.min(WAIT_SEC, Math.max(5, Number(args.timeoutSec) || WAIT_SEC))
   const data = await seatCall(
     "/api/v1/wait",
-    { after: seat.cursor ?? 0, timeoutMs: sec * 1000 },
+    { after: seat.cursor ?? 0, timeoutMs: sec * 1000, ...(!WOKEN_BY_ROOM ? { via: "mcp" } : {}) },
     { timeoutMs: sec * 1000 + 15_000, signal },
   )
   if (data.aborted) return "已取消等待。"

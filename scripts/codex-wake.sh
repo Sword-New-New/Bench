@@ -63,13 +63,27 @@ fi
 if [[ -n "${BENCH_EFFORT:-}" ]]; then
   pick+=(-c "model_reasoning_effort=\"$BENCH_EFFORT\"")
 fi
-# Where its context compacts by itself, if the user set one (lib/context.ts).
+# Explicit context window and auto-compact point, if the user set them (lib/context.ts).
+if [[ "${BENCH_CONTEXT_WINDOW:-}" =~ ^[0-9]+$ ]]; then
+  pick+=(-c "model_context_window=$BENCH_CONTEXT_WINDOW")
+fi
 if [[ "${BENCH_COMPACT_WINDOW:-}" =~ ^[0-9]+$ ]]; then
   pick+=(-c "model_auto_compact_token_limit=$BENCH_COMPACT_WINDOW")
 fi
 if [[ -n "${BENCH_URL:-}" ]]; then
   pick+=(-c "mcp_servers.bench.env.BENCH_URL=\"$BENCH_URL\"")
 fi
+# Always supply command/args for mcp_servers.bench so codex won't fail with
+# "invalid transport in mcp_servers.bench" when register-mcp.sh hasn't been run.
+node_cfg="$node_bin"
+if command -v cygpath >/dev/null 2>&1 && [[ -e "$node_cfg" ]]; then
+  node_cfg="$(cygpath -m "$node_cfg")"
+fi
+pick+=(
+  -c "mcp_servers.bench.command=\"$node_cfg\""
+  -c "mcp_servers.bench.args=[\"$here_node/bench-mcp.mjs\",\"--agent\",\"codex\"]"
+  -c "mcp_servers.bench.tool_timeout_sec=600"
+)
 # Nobody can be asked on this path (only codex-app.mjs puts approvals on the
 # page), so it may write in its workspace and nothing more.
 pick+=(-c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"')

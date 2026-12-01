@@ -47,6 +47,27 @@ function seconds(ms: number) {
 export function selfcheck(agentId: string) {
   const agent = agentState(agentId)
   if (!agent) return null
+  if (agent.pullOnly) {
+    const standby = isStandby(agentId)
+    const checks: Check[] = [
+      {
+        name: "接入方式",
+        ok: true,
+        detail: `MCP 接入${agent.agentName ? `（${agent.agentName}）` : ""}：不走命令行唤起，不依赖本机 CLI`,
+      },
+      {
+        name: "消息投递",
+        ok: true,
+        detail: standby
+          ? "你正挂在 bench_wait 里，别人 @ 你时会当场送到"
+          : "别人 @ 你时消息会留在房间，等你用 bench_wait 或 bench_inbox 来取",
+      },
+    ]
+    const summary = standby
+      ? "检查通过。你通过 MCP 接入并正挂在 bench_wait 里，别人 @ 你时会当场收到，不会触发命令行唤起。"
+      : "检查通过。你通过 MCP 接入房间，别人 @ 你时房间不会用命令行唤起，消息会留好等你调用 bench_wait 或 bench_inbox 来取。"
+    return { seat: agent.name, ok: true, checks, lastRun: null, standby, summary }
+  }
   const checks: Check[] = []
   const kind = agent.agentName ?? ""
   const session = agent.session ?? ""

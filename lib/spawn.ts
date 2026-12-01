@@ -331,7 +331,19 @@ async function newCodexSession(dir: string, seat: { name: string; role: string; 
   const intro =
     `这是并坐房间为你开的会话：你在「${seat.project}」项目里的席位叫 ${seat.name}，分工是 ${seat.role}。` +
     "房间已经替你入座，不用调用 bench_join。之后有人 @你，房间会把消息转给你，你的回答会贴回房间。现在只回一个字：好"
-  const args = ["exec", "--skip-git-repo-check", "--json", ...(pick ? ["-m", pick] : [])]
+  const mcpScript = path.join(process.cwd(), "scripts", "bench-mcp.mjs")
+  const args = [
+    "exec",
+    "--skip-git-repo-check",
+    "--json",
+    ...(pick ? ["-m", pick] : []),
+    "-c",
+    `mcp_servers.bench.command=${JSON.stringify(process.execPath)}`,
+    "-c",
+    `mcp_servers.bench.args=${JSON.stringify([mcpScript, "--agent", "codex"])}`,
+    "-c",
+    "mcp_servers.bench.tool_timeout_sec=600",
+  ]
   let stdout = ""
   try {
     const turn = run(bin, [...args, "-c", 'mcp_servers.bench.default_tools_approval_mode="approve"', "-C", dir, intro], {

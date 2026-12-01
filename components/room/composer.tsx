@@ -182,7 +182,7 @@ export function Composer({
   // A seat once shown keeps its chip while it sits here: seats that work come
   // online and drop off again all the time, and the row would grow, shrink and
   // rename its chips under you with every one of them.
-  const reachableNow = agents.filter((agent) => agent.status !== "offline" || agent.callable).map((agent) => agent.id)
+  const reachableNow = agents.filter((agent) => agent.status !== "offline" || agent.callable || agent.pullOnly).map((agent) => agent.id)
   const seated = new Set(agents.map((agent) => agent.id))
   const [shownIds, setShownIds] = useState<string[]>([])
   const keep = [...new Set([...shownIds.filter((id) => seated.has(id)), ...reachableNow])]

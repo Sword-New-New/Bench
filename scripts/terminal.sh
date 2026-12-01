@@ -60,6 +60,7 @@ case "$kind" in
     [[ -n "$bin" && -x "$bin" ]] || { echo "找不到 codex 可执行文件" >&2; exit 127; }
     [[ -n "${BENCH_MODEL:-}" ]] && model=(-m "$BENCH_MODEL")
     [[ -n "${BENCH_EFFORT:-}" ]] && model+=(-c "model_reasoning_effort=\"$BENCH_EFFORT\"")
+    [[ "${BENCH_CONTEXT_WINDOW:-}" =~ ^[0-9]+$ ]] && model+=(-c "model_context_window=$BENCH_CONTEXT_WINDOW")
     [[ "${BENCH_COMPACT_WINDOW:-}" =~ ^[0-9]+$ ]] && model+=(-c "model_auto_compact_token_limit=$BENCH_COMPACT_WINDOW")
     file="$(find "$HOME/.codex/sessions" -name "rollout-*-$session.jsonl" 2>/dev/null | head -1 || true)"
     if [[ -n "$file" ]]; then
@@ -79,7 +80,18 @@ case "$kind" in
       cd "$BENCH_NEW_DIR"
     fi
     # Codex doesn't tell its MCP server the thread id; the bench tools need it.
-    MSYS_NO_PATHCONV=1 exec "$bin" resume "${model[@]}" -c "mcp_servers.bench.env.BENCH_UUID=\"$session\"" "$session"
+    # Supply command/args too so codex won't fail with invalid transport when
+    # register-mcp.sh hasn't been run yet.
+    node_cfg="$node_bin"
+    if command -v cygpath >/dev/null 2>&1 && [[ -e "$node_cfg" ]]; then
+      node_cfg="$(cygpath -m "$node_cfg")"
+    fi
+    MSYS_NO_PATHCONV=1 exec "$bin" resume "${model[@]}" \
+      -c "mcp_servers.bench.command=\"$node_cfg\"" \
+      -c "mcp_servers.bench.args=[\"$here_node/bench-mcp.mjs\",\"--agent\",\"codex\"]" \
+      -c "mcp_servers.bench.tool_timeout_sec=600" \
+      -c "mcp_servers.bench.env.BENCH_UUID=\"$session\"" \
+      "$session"
     ;;
   *)
     echo "$kind 还不能在房间里开终端" >&2

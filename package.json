@@ -15,6 +15,7 @@
     "start": "next start -p 4399 -H 127.0.0.1",
     "lint": "eslint",
     "test": "node scripts/test-room.mjs",
+    "test:workflows": "node scripts/test-workflows.mjs && node scripts/test-workflow-engine.mjs && node scripts/test-workflow-restart.mjs",
     "open": "node scripts/open-room.mjs",
     "stop": "node scripts/stop-bench.mjs",
     "restore": "node scripts/restore-bench.mjs",

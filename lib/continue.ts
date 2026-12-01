@@ -1,7 +1,7 @@
 import { adapterFor, installed } from "@/lib/adapters"
 import { dbGetMeta, dbSetMeta } from "@/lib/db"
 import { isLaneIdle, registerSeatUserStopped } from "@/lib/lane-state"
-import { registerContinueWoken } from "@/lib/owes"
+import { registerContinueWoken, settledCallSeq } from "@/lib/owes"
 import { noteSeatStalled } from "@/lib/patrol"
 import { isKindQuotaBlocked } from "@/lib/quota"
 import { awaitingReview, reviewAsked } from "@/lib/review"
@@ -293,13 +293,14 @@ export function sweepContinue(now = Date.now()): { woken: string[]; reported: st
 
           const raw = agentState(seat.id)
           const wokeAt = raw?.wokeAt ?? 0
+          const clearedSeq = settledCallSeq(seat.id, raw?.seenSeq, snap.messages)
           const owed = sortOwedTasks(tasksOwedBy(seat.id))
           const nonRoomCallIds: string[] = []
           for (const msg of snap.messages) {
             if (msg.recalled || msg.authorId === "room") continue
             const call = msg.calls?.find((c) => c.id === seat.id)
             if (!call || (call.state !== "failed" && call.state !== "cut")) continue
-            if (call.at <= wokeAt) continue
+            if (call.at <= wokeAt || msg.seq <= clearedSeq) continue
             nonRoomCallIds.push(msg.id)
           }
 
@@ -333,8 +334,8 @@ export function sweepContinue(now = Date.now()): { woken: string[]; reported: st
           if ((seat.owes?.since ?? 0) < s.bootAt) continue
           // Guard 2: user intentionally stopped this seat, and hasn't called it again yet.
           if (isSeatUserStopped(seat.id)) continue
-          // Guard 3: cannot be woken (missing client/session, missing adapter, or client CLI not installed).
-          if (!raw?.agentName || !raw.session) continue
+          // Guard 3: cannot be woken (pull-only MCP seat, missing client/session, missing adapter, or client CLI not installed).
+          if (raw?.pullOnly || !raw?.agentName || !raw.session) continue
           const adapter = adapterFor(raw.agentName)
           if (!adapter || !installed(adapter.command)) continue
           // Guard 4: waiting in bench_wait or open in web terminal.

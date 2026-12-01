@@ -1482,9 +1482,11 @@ function Calls({
         const text =
           call.state === "picked" && !call.runId
             ? "已取走"
-            : call.state === "retrying"
-              ? `${look.text} ${call.note?.match(/^\d+\/\d+/)?.[0] ?? ""}`.trim()
-              : look.text
+            : call.state === "held" && (call.note?.includes("MCP") || call.note?.includes("等它来取"))
+              ? "等它取"
+              : call.state === "retrying"
+                ? `${look.text} ${call.note?.match(/^\d+\/\d+/)?.[0] ?? ""}`.trim()
+                : look.text
         const why =
           call.state === "failed" && call.note
             ? `：${call.note.length > 64 ? `${call.note.slice(0, 64)}…` : call.note}`

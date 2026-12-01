@@ -11,19 +11,20 @@ register("./ts-alias.mjs", import.meta.url)
 const dir = mkdtempSync(path.join(os.tmpdir(), "bench-wf-engine-"))
 process.env.BENCH_DATA_DIR = dir
 
-const { createProject, inProject, join, snapshot } = await import("../lib/store.ts")
+const { createProject, inProject, join, removeAgent, renameAgent, snapshot } = await import("../lib/store.ts")
+const { dbGetWorkflowRun, dbSaveWorkflowRun } = await import("../lib/db.ts")
 const { saveWorkflow } = await import("../lib/workflows.ts")
 const {
   approveWorkflowGate,
   listWorkflowRuns,
   pauseWorkflowRun,
   rejectWorkflowGate,
-  replaceWorkflowNodeSeat,
   resumeWorkflowRun,
   retryWorkflowNode,
   setWorkflowRunnerForTest,
   startWorkflowRun,
   stopWorkflowRun,
+  workflowRunAction,
 } = await import("../lib/workflow-engine.ts")
 
 // Deterministic manual runner: records queued jobs so tests control exact completion order.
@@ -121,7 +122,10 @@ try {
   // 6. Replace Gamma mid-run with Backup seat -> cancels old attempt & dispatches Backup.
   const oldGammaJob = queued.shift()
   assert.ok(oldGammaJob)
-  run = replaceWorkflowNodeSeat(pid, run.id, 1, gammaNodeId, "Backup")
+  run = inProject(pid, () => workflowRunAction({
+    as: "human", action: "replace", runId: run.id, stageIndex: 1, nodeId: gammaNodeId,
+    seatName: "Backup", // Older clients only sent the selected name.
+  })).run
   assert.equal(run.stages[1].nodes[1].seatName, "Backup")
   assert.equal(queued.length, 1)
   assert.ok(cancelled.length >= 1)
@@ -152,14 +156,75 @@ try {
 
   // 8. Stop test on a fresh run.
   const run2 = startWorkflowRun(pid, { workflowId: wf.id, requirement: "测试终止" })
+  const stoppedJob = queued.shift()
   const stopped = stopWorkflowRun(pid, run2.id)
   assert.equal(stopped.status, "stopped")
+  assert.ok(cancelled.includes(stoppedJob.id))
 
   // 9. Verify ZERO group chat messages were polluted by the independent workflow engine.
   const chatAfter = inProject(pid, () => snapshot().messages.length)
   assert.equal(chatAfter, chatBefore)
 
-  console.log("PASS workflow-engine: multi-stage fan-in, gate reject/approve, retry, replace, pause/resume/stop, zero chat pollution")
+  // A seat can change its name while an earlier stage is running.
+  const namedRun = startWorkflowRun(pid, {
+    requirement: "测试席位改名",
+    stages: [{ seats: ["Alpha"] }, { seats: ["Beta"] }],
+  })
+  const namedNode = namedRun.stages[1].nodes[0]
+  const replacement = inProject(pid, () => {
+    renameAgent(namedNode.seatId, "前端")
+    return join({ name: "Beta", role: "替补", model: "mock" }).agent
+  })
+  queued.shift().onFinish({ out: "第一阶段完成" })
+  const renamedJob = queued.shift()
+  assert.equal(renamedJob.agentId, namedNode.seatId, "改名后仍应派给原来绑定的席位")
+  assert.ok(renamedJob.prompt.includes("你的席位是 前端"))
+  const renamedNode = dbGetWorkflowRun(namedRun.id).stages[1].nodes[0]
+  assert.equal(renamedNode.seatName, "前端")
+  assert.equal(renamedNode.seatId, namedNode.seatId)
+  renamedJob.onFinish({ out: "", failure: "模拟失败" })
+
+  // Choose a replacement before the names change again, as a user with an open picker can.
+  const replaceRequest = {
+    as: "human", action: "replace", runId: namedRun.id, stageIndex: 1, nodeId: namedNode.id,
+    seatId: replacement.id, seatName: replacement.name,
+  }
+  inProject(pid, () => {
+    removeAgent(namedNode.seatId)
+    renameAgent(replacement.id, "前端")
+    join({ name: replacement.name, role: "同名席位", model: "mock" })
+  })
+  const failed = retryWorkflowNode(pid, namedRun.id, 1, namedNode.id)
+  assert.equal(failed.status, "failed")
+  assert.equal(failed.stages[1].nodes[0].seatId, namedNode.seatId)
+  assert.match(failed.stages[1].nodes[0].error, /换人/)
+  assert.equal(queued.length, 0)
+  assert.throws(() => inProject(pid, () => workflowRunAction({
+    ...replaceRequest, seatId: namedNode.seatId, seatName: "前端",
+  })), /重新选择/)
+  assert.equal(dbGetWorkflowRun(namedRun.id).stages[1].nodes[0].seatId, namedNode.seatId)
+  assert.equal(queued.length, 0)
+  const replaced = inProject(pid, () => workflowRunAction(replaceRequest)).run
+  assert.equal(replaced.stages[1].nodes[0].seatId, replacement.id)
+  assert.equal(replaced.stages[1].nodes[0].seatName, "前端")
+  const replacementJob = queued.shift()
+  assert.equal(replacementJob.agentId, replacement.id)
+  replacementJob.onFinish({ out: "替补完成" })
+
+  // A persisted node from before seat IDs binds by its saved name on first dispatch.
+  const legacy = startWorkflowRun(pid, {
+    requirement: "测试旧记录",
+    stages: [{ seats: ["Alpha"] }, { seats: ["前端"] }],
+  })
+  delete legacy.stages[1].nodes[0].seatId
+  dbSaveWorkflowRun(legacy)
+  queued.shift().onFinish({ out: "第一阶段完成" })
+  const legacyJob = queued.shift()
+  assert.equal(legacyJob.agentId, replacement.id)
+  assert.equal(dbGetWorkflowRun(legacy.id).stages[1].nodes[0].seatId, replacement.id)
+  legacyJob.onFinish({ out: "旧记录完成" })
+
+  console.log("PASS workflow-engine: fan-in, gates, retry, replace, pause/resume/stop, zero chat pollution, seat identity and legacy bindings")
 } finally {
   setWorkflowRunnerForTest(null)
   try { globalThis.__benchSqlite?.db?.close() } catch {}

@@ -25,6 +25,9 @@ export type PublicAgent = {
   agentName: string
   hasSession: boolean
   callable: boolean
+  // Joined over MCP (bench-mcp.mjs) instead of CLI-managed: never launch a CLI
+  // wake for it; leave mentions queued for it to pull via bench_wait/bench_inbox.
+  pullOnly?: boolean
   // Blocked in bench_wait right now: a message for it is delivered at once.
   standby: boolean
   // The wake it is in the middle of; its steps are at /api/v1/runs/<id>.

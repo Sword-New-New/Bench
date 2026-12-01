@@ -95,13 +95,17 @@ type RosterRowProps = Props & { now: number }
 function reach(kind: Kind, seats: PublicAgent[], adapters: AdapterInfo[] | null) {
   const adapter = adapters?.find((item) => item.name === kind.id)
   const online = seats.filter((agent) => agent.status !== "offline").length
-  if (adapters && !adapter) return { text: "缺唤起命令", tone: "warn" as const }
-  if (adapter && !adapter.installed) return { text: "未安装", tone: "warn" as const }
+  const hasPullOnly = seats.some((agent) => agent.pullOnly)
+  if (!hasPullOnly) {
+    if (adapters && !adapter) return { text: "缺唤起命令", tone: "warn" as const }
+    if (adapter && !adapter.installed) return { text: "未安装", tone: "warn" as const }
+  }
   if (seats.length === 0) return { text: "未接入", tone: "muted" as const }
   const standby = seats.filter((agent) => agent.standby && agent.status !== "offline").length
   if (standby > 0) return { text: `${standby} 个待命`, tone: "ok" as const }
   if (online > 0) return { text: `${online} 个在线`, tone: "ok" as const }
   if (seats.some((agent) => agent.callable)) return { text: "离线 · 点名可叫醒", tone: "ok" as const }
+  if (hasPullOnly) return { text: "MCP · 等它来取", tone: "ok" as const }
   return { text: "离线 · 未报会话", tone: "warn" as const }
 }
 
@@ -418,6 +422,13 @@ function SeatRow({ agent, ...props }: RosterRowProps & { agent: PublicAgent }) {
               title="守候中，点名立刻收到"
             >
               待命
+            </span>
+          ) : agent.pullOnly ? (
+            <span
+              className="shrink-0 rounded-full bg-sky-500/12 px-1.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300"
+              title="MCP 接入：点名消息留在房间等它来取，不走命令行唤起"
+            >
+              MCP
             </span>
           ) : null}
         </button>

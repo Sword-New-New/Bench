@@ -66,6 +66,7 @@ type CanvasNode = {
   key: string
   stageIndex: number
   nodeId: string
+  seatId?: string
   seatName: string
   status: WorkflowNodeStatus
   desc: string
@@ -73,6 +74,10 @@ type CanvasNode = {
   y: number
   w: number
   h: number
+}
+
+function assignedSeat(agents: PublicAgent[], node: Pick<WorkflowRunNode, "seatId" | "seatName">) {
+  return agents.find((seat) => !seat.demo && (node.seatId ? seat.id === node.seatId : seat.name === node.seatName))
 }
 
 type CanvasTrace = {
@@ -125,6 +130,7 @@ export function StagePipelineCanvas({
     gateStatus?: "pending" | "approved" | "rejected"
     nodes: {
       id: string
+      seatId?: string
       seatName: string
       status: WorkflowNodeStatus
       desc?: string
@@ -136,8 +142,6 @@ export function StagePipelineCanvas({
   onSelectNode?: (stageIndex: number, nodeId: string) => void
   compact?: boolean
 }) {
-  const byName = useMemo(() => new Map(agents.map((a) => [a.name, a])), [agents])
-
   const layout = useMemo(() => {
     const colW = compact ? 148 : 176
     const colGap = compact ? 66 : 86
@@ -167,6 +171,7 @@ export function StagePipelineCanvas({
           key: `${sIdx}:${n.id}`,
           stageIndex: sIdx,
           nodeId: n.id,
+          seatId: n.seatId,
           seatName: n.seatName,
           status: n.status,
           desc: n.desc ?? NODE_STATUS_TEXT[n.status],
@@ -358,9 +363,9 @@ export function StagePipelineCanvas({
 
         {/* Seat nodes */}
         {layout.nodes.map((node) => {
-          const seat = byName.get(node.seatName)
+          const seat = assignedSeat(agents, node)
           const color = seat ? seatLook(seat).color : "#94a3b8"
-          const missing = !seat || seat.demo
+          const missing = !seat
           const selected = selectedKey === node.key
           const descColor =
             node.status === "running"
@@ -406,7 +411,7 @@ export function StagePipelineCanvas({
                       }`}
                       style={{ background: node.status === "waiting_help" ? "#f59e0b" : color }}
                     />
-                    <span className="truncate text-xs font-semibold text-foreground">{node.seatName}</span>
+                    <span className="truncate text-xs font-semibold text-foreground">{seat?.name ?? node.seatName}</span>
                   </div>
                   {seat?.model ? (
                     <span className="max-w-[5rem] truncate text-[10px] text-muted-foreground">{seat.model}</span>
@@ -463,7 +468,7 @@ export function WorkflowWorkspace({
   const [rejectOpen, setRejectOpen] = useState(false)
   const [rejectFeedback, setRejectFeedback] = useState("")
   const [retryNote, setRetryNote] = useState("")
-  const [replaceSeat, setReplaceSeat] = useState("")
+  const [replacement, setReplacement] = useState<{ nodeId: string; seatId: string } | null>(null)
 
   const activeRun =
     selectedRunId === "new"
@@ -870,6 +875,7 @@ export function WorkflowWorkspace({
                     gateStatus: st.gateStatus,
                     nodes: st.nodes.map((n) => ({
                       id: n.id,
+                      seatId: n.seatId,
                       seatName: n.seatName,
                       status: n.status,
                       desc: n.error
@@ -954,14 +960,13 @@ export function WorkflowWorkspace({
                 stageIndex={inspected.stageIndex}
                 node={inspected.node}
                 stageTitle={inspected.stage.title}
-                agents={agents}
                 realSeats={realSeats}
                 seatNames={seatNames}
                 busy={busy}
                 retryNote={retryNote}
                 onRetryNote={setRetryNote}
-                replaceSeat={replaceSeat}
-                onReplaceSeat={setReplaceSeat}
+                replacementId={replacement?.nodeId === inspected.node.id ? replacement.seatId : ""}
+                onReplaceSeat={(seatId) => setReplacement({ nodeId: inspected.node.id, seatId })}
                 onOpenRun={onOpenRun}
                 onRetry={() =>
                   void callRunApi(
@@ -977,20 +982,21 @@ export function WorkflowWorkspace({
                     if (res) setRetryNote("")
                   })
                 }
-                onReplace={(seatName) =>
+                onReplace={(seat) =>
                   void callRunApi(
                     {
                       action: "replace",
                       runId: activeRun.id,
                       stageIndex: inspected.stageIndex,
                       nodeId: inspected.node.id,
-                      seatName,
+                      seatId: seat.id,
+                      seatName: seat.name,
                       note: retryNote.trim() || undefined,
                     },
-                    `已改由 ${seatName} 顶替这一步`,
+                    `已改由 ${seat.name} 顶替这一步`,
                   ).then((res) => {
                     if (res) {
-                      setReplaceSeat("")
+                      setReplacement(null)
                       setRetryNote("")
                     }
                   })
@@ -1009,13 +1015,12 @@ function NodeInspector({
   stageIndex,
   node,
   stageTitle,
-  agents,
   realSeats,
   seatNames,
   busy,
   retryNote,
   onRetryNote,
-  replaceSeat,
+  replacementId,
   onReplaceSeat,
   onOpenRun,
   onRetry,
@@ -1025,21 +1030,22 @@ function NodeInspector({
   stageIndex: number
   node: WorkflowRunNode
   stageTitle: string
-  agents: PublicAgent[]
   realSeats: PublicAgent[]
   seatNames: string[]
   busy: boolean
   retryNote: string
   onRetryNote: (v: string) => void
-  replaceSeat: string
+  replacementId: string
   onReplaceSeat: (v: string) => void
   onOpenRun: (runId: string) => void
   onRetry: () => void
-  onReplace: (seatName: string) => void
+  onReplace: (seat: PublicAgent) => void
 }) {
-  const seat = agents.find((a) => a.name === node.seatName)
+  const seat = assignedSeat(realSeats, node)
+  const seatName = seat?.name ?? node.seatName
   const color = seat ? seatLook(seat).color : "#94a3b8"
-  const others = realSeats.filter((s) => s.name !== node.seatName)
+  const others = realSeats.filter((s) => s.id !== seat?.id)
+  const replacement = others.find((s) => s.id === replacementId)
   const canRecover = run.status !== "stopped" && node.status !== "running"
 
   return (
@@ -1047,7 +1053,7 @@ function NodeInspector({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="size-2.5 rounded-full" style={{ background: color }} />
-          <span className="text-sm font-semibold">{node.seatName}</span>
+          <span className="text-sm font-semibold">{seatName}</span>
           <span className="text-xs text-muted-foreground">
             第 {stageIndex + 1} 阶段 · {stageTitle}
           </span>
@@ -1091,13 +1097,13 @@ function NodeInspector({
             <div className="flex items-center gap-1.5">
               <select
                 aria-label="选择顶替席位"
-                value={replaceSeat}
+                value={replacement?.id ?? ""}
                 onChange={(e) => onReplaceSeat(e.target.value)}
                 className="h-8 rounded-md border border-border bg-background/80 px-2 text-xs outline-none"
               >
                 <option value="">换个 AI 顶替…</option>
                 {others.map((s) => (
-                  <option key={s.id} value={s.name}>
+                  <option key={s.id} value={s.id}>
                     {s.name}
                     {s.model ? `（${s.model}）` : ""}
                   </option>
@@ -1107,8 +1113,8 @@ function NodeInspector({
                 type="button"
                 size="xs"
                 variant="secondary"
-                disabled={busy || !replaceSeat}
-                onClick={() => replaceSeat && onReplace(replaceSeat)}
+                disabled={busy || !replacement}
+                onClick={() => replacement && onReplace(replacement)}
               >
                 <ArrowRightLeft className="size-3.5" />
                 顶替并跑
@@ -1127,18 +1133,18 @@ function NodeInspector({
 
       {node.status === "waiting_help" ? (
         <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-600 dark:text-amber-300">
-          {node.seatName} 在执行中途提出了问题或申请了权限，请在右侧「等你定」回答或批准，完成后它会自动继续。
+          {seatName} 在执行中途提出了问题或申请了权限，请在右侧「等你定」回答或批准，完成后它会自动继续。
         </div>
       ) : null}
 
       {node.output ? (
         <div className="max-h-[42vh] overflow-y-auto rounded-xl border border-border/60 bg-background/55 px-4 py-3 text-sm leading-relaxed">
-          <Markdown text={node.output} names={seatNames} from={node.seatId} />
+          <Markdown text={node.output} names={seatNames} from={node.seatId ?? seat?.id} />
         </div>
       ) : (
         <p className="py-4 text-center text-xs text-muted-foreground">
           {node.status === "running"
-            ? `${node.seatName} 正在执行本阶段，可点右上角「查看执行过程」实时看进度…`
+            ? `${seatName} 正在执行本阶段，可点右上角「查看执行过程」实时看进度…`
             : "该节点尚无产出"}
         </p>
       )}

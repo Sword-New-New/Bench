@@ -6,7 +6,7 @@ import type { Readable, Writable } from "node:stream"
 import { createHash, randomBytes } from "node:crypto"
 import { StringDecoder } from "node:string_decoder"
 
-import { adapterFor, commandFor, modelOf, summonPath, type Adapter } from "@/lib/adapters"
+import { adapterFor, commandFor, installed, modelOf, summonPath, type Adapter } from "@/lib/adapters"
 import { clearSeatUserStopped, markSeatUserStopped } from "@/lib/continue"
 import { compactEnv, CONTEXT_KINDS, seatContext, type SeatContext } from "@/lib/context"
 import { dbLoadLanes, dbSaveLane } from "@/lib/db"
@@ -14,6 +14,7 @@ import { createParser, liveLine } from "@/lib/events"
 import { ApiError } from "@/lib/http"
 import { isSeatStoppedByUser, registerLaneIdle, registerLaneReader } from "@/lib/lane-state"
 import { detectLimit, unwrapErrorMessage, whenText } from "@/lib/limits"
+import { hasFull } from "@/lib/permits"
 import { killTree, wakeCommand } from "@/lib/platform"
 import { accepting, deliver, openTerminal } from "@/lib/terminal"
 import { onTerminalClosed, terminalOpen } from "@/lib/terminal-state"
@@ -61,6 +62,7 @@ import {
   summarySource,
   summonCandidates,
   END_MARK,
+  PRESENCE_STALE_MS,
   askSettled,
   userName,
   gisterSeat,
@@ -1004,6 +1006,8 @@ function launch(
         BENCH_SESSION: agent.session,
         // Lets a hook in the run fetch what calls the seat meanwhile (takeQueued).
         ...(lane(agent.id).key ? { BENCH_RUN_KEY: lane(agent.id).key } : {}),
+        // Whether this seat currently has full permission (autoFull or granted for this wake).
+        ...(hasFull(agent.id) ? { BENCH_FULL: "1" } : {}),
         // A session the room created: where its first wake starts it.
         ...(agent.workdir ? { BENCH_NEW_DIR: agent.workdir } : {}),
         // The model the user picked for it (lib/models.ts); unset, the default.
@@ -1530,7 +1534,7 @@ function pickAutoChecker(task: Task, avoid: string[] = []): { seat?: PublicAgent
       return false
     }
     const agent = agentState(item.id)
-    if (!agent?.agentName || !agent.session || !adapterFor(agent.agentName)) {
+    if (agent?.pullOnly || !agent?.agentName || !agent.session || !adapterFor(agent.agentName)) {
       reasons.push(`${item.name} 叫不醒`)
       return false
     }
@@ -1624,6 +1628,9 @@ function requestCheck(taskId: string, at: number, cause?: "stale" | "limit") {
   }
 
   const agent = agentState(seat.id)
+  if (agent?.pullOnly) {
+    return skip(`复验人 ${seat.name} 通过 MCP 接入、不走命令行唤起，这次跳过`)
+  }
   if (!agent?.agentName || !agent.session || !adapterFor(agent.agentName)) {
     return skip(`复验人 ${seat.name} 叫不醒（没有会话或唤起命令），这次跳过`)
   }
@@ -1911,10 +1918,15 @@ function checkTask(agent: NonNullable<ReturnType<typeof agentState>>, item: { ta
   const queue = lane(agent.id)
   queue.running = true
   const log = startRun(agent.id, agent.name, "check", { project: currentProject(), ask: `复验「${task.title}」` })
+  queue.key = randomBytes(12).toString("hex")
+  queue.project = currentProject()
+  queue.log = log
   setTaskCheck(item.taskId, item.at, { state: "running", runId: log.id })
   const seat = busy(agent.id, `在复验「${task.title}」`)
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
+    queue.key = undefined
+    queue.log = undefined
     const verdict = stopped ? null : failure ? null : verdictOf(out)
     endRun(
       log,
@@ -1993,7 +2005,7 @@ function flushGists(project: string) {
       const seat = gisterSeat()
       if (!seat) return
       const agent = agentState(seat.id)
-      if (!agent?.agentName || !agent.session || !adapterFor(agent.agentName) || isStandby(agent.id)) return
+      if (agent?.pullOnly || !agent?.agentName || !agent.session || !adapterFor(agent.agentName) || isStandby(agent.id)) return
       const queue = lane(agent.id)
       queue.gists = [...new Set([...(queue.gists ?? []), ...batch.ids])].slice(-GIST_BATCH * 4)
       run(agent.id)
@@ -2254,9 +2266,14 @@ function answerWhisper(agent: NonNullable<ReturnType<typeof agentState>>, text: 
   queue.running = true
   const startedLink = { agentName: agent.agentName, session: agent.session }
   const log = startRun(agent.id, agent.name, "private", { project: currentProject(), ask: text })
+  queue.key = randomBytes(12).toString("hex")
+  queue.project = currentProject()
+  queue.log = log
   const seat = busy(agent.id, "在回你单独说的话")
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
+    queue.key = undefined
+    queue.log = undefined
     if (!stopped && !failure) {
       log.answer = out.slice(0, 4000)
       markWoken(agent.id, startedLink)
@@ -2374,6 +2391,7 @@ export function cancelWorkflowJob(projectId: string, agentId: string, jobId: str
 function wakeable(agentId: string) {
   const agent = agentState(agentId)
   if (!agent) throw new ApiError(404, "这个席位不在了")
+  if (agent.pullOnly) throw new ApiError(409, `${agent.name} 是通过 MCP 接入的，不走命令行唤起，直接在群里 @ 它等它来取`)
   if (isStandby(agent.id)) throw new ApiError(409, `${agent.name} 正挂在 bench_wait 里自己守着房间，直接在群里 @ 它`)
   if (!agent.agentName || !agent.session || !adapterFor(agent.agentName)) {
     throw new ApiError(400, `${agent.name} 叫不醒，没法单独说`)
@@ -2547,7 +2565,15 @@ export function takeQueued(by: { key?: string; agentId?: string }) {
   }
   if (!agentId) return { text: "", count: 0 }
   const queue = lane(agentId)
-  if (queue.paused || !queue.running || !queue.key || !queue.project || queue.pending.length === 0) {
+  if (
+    queue.paused ||
+    !queue.running ||
+    !queue.key ||
+    !queue.project ||
+    queue.log?.purpose === "private" ||
+    queue.log?.purpose === "check" ||
+    queue.pending.length === 0
+  ) {
     return { text: "", count: 0 }
   }
   const items = queue.pending
@@ -2646,6 +2672,25 @@ function wake(message: Message) {
     // a line stops when a seat ends it (【本轮结束】 / end: true, which
     // mentions nobody) or the user steps in. The hop is still kept per seat.
     calledAt().set(agent.id, hop)
+    // A seat that joined over MCP (or uses wait without a local CLI) pulls
+    // messages itself (bench_wait / bench_inbox); never attempt a CLI wake.
+    const rawAgent = agentState(agent.id)
+    const adapter = agent.agentName ? adapterFor(agent.agentName) : null
+    const noLocalCli = Boolean(!rawAgent?.workdir && adapter && !installed(adapter.command))
+    if (agent.pullOnly || noLocalCli) {
+      if (isWaiting(agent.id)) {
+        note([message.id], agent.id, "picked", { note: "它守着房间，当场取走" })
+      } else {
+        if (cooled(`${agent.id}:standby`, NOTE_GAP_MS)) {
+          const alive = Date.now() - agent.lastSeenAt <= PRESENCE_STALE_MS
+          postSystem(shortSys(alive ? `${agent.name} 正忙，消息排队等它取` : `${agent.name} 消息已留好，等它来取`))
+        }
+        note([message.id], agent.id, "held", {
+          note: agent.pullOnly ? "MCP 接入，等它来取" : "未装命令行工具，等它来取",
+        })
+      }
+      continue
+    }
     // A seat on standby picks the message up from its own wait loop; waking it
     // with a command would start a second run on the same session.
     if (isStandby(agent.id)) {
@@ -2668,7 +2713,11 @@ function wake(message: Message) {
 }
 
 // Queue a message for a seat and wake it, or say why it can't be woken.
-function enqueue(agent: { id: string; name: string; agentName?: string; session?: string }, message: Message, hop: number) {
+function enqueue(agent: { id: string; name: string; agentName?: string; session?: string; pullOnly?: boolean }, message: Message, hop: number) {
+  if (agent.pullOnly || agentState(agent.id)?.pullOnly) {
+    note([message.id], agent.id, "held", { note: "MCP 接入，等它来取" })
+    return
+  }
   if (!agent.agentName || !agent.session) {
     if (cooled(`${agent.id}:session`, NOTE_GAP_MS)) {
       postSystem(shortSys(`${agent.name} 未报会话 id，叫不醒`))
@@ -2734,10 +2783,13 @@ function announceInterrupted() {
             pulseAgent(item.agentId, "idle", INTERRUPTED_DOING)
           } catch {}
         }
-        const shown = list.length === 1 ? list[0].agentName : `${list[0].agentName} 等 ${list.length} 个席位`
+        // Workflow attempts are retried from their nodes with the original stage context.
+        const wakes = list.filter((item) => item.purpose !== "workflow")
+        if (!wakes.length) return
+        const shown = wakes.length === 1 ? wakes[0].agentName : `${wakes[0].agentName} 等 ${wakes.length} 个席位`
         postInterrupted(
-          shortSys(`重启打断了 ${shown}，${list.some((item) => !userPaused(item.agentId)) ? "稍后自动接上" : "点下方重新叫醒"}`),
-          list.map((item) => ({
+          shortSys(`重启打断了 ${shown}，${wakes.some((item) => !userPaused(item.agentId)) ? "稍后自动接上" : "点下方重新叫醒"}`),
+          wakes.map((item) => ({
             runId: item.id,
             agentId: item.agentId,
             agentName: item.agentName,
@@ -2774,7 +2826,7 @@ function scheduleRestartResume(cut: Run[]) {
   const seats: string[] = []
   const runsOf = new Map<string, string[]>()
   for (const item of cut) {
-    if (!item.project) continue
+    if (!item.project || item.purpose === "workflow") continue
     if (!runsOf.has(item.agentId)) seats.push(item.agentId)
     runsOf.set(item.agentId, [...(runsOf.get(item.agentId) ?? []), item.id])
   }
@@ -2850,11 +2902,12 @@ function settleOpenCalls() {
               continue
             }
           } else if (call.state === "held") {
-            if (isStandby(call.id)) continue
-            if ((agentState(call.id)?.seenSeq ?? 0) >= seq) {
-              note([messageId], call.id, "picked", { note: "它守着房间，自己取走了" })
+            const heldAgent = agentState(call.id)
+            if ((heldAgent?.seenSeq ?? 0) >= seq) {
+              note([messageId], call.id, "picked", { note: heldAgent?.pullOnly ? "已通过 MCP 取走" : "它守着房间，自己取走了" })
               continue
             }
+            if (heldAgent?.pullOnly || isStandby(call.id)) continue
           } else if (call.runId) {
             if (activeRun(call.id)?.id === call.runId) continue
           } else {
@@ -2875,6 +2928,7 @@ function settleOpenCalls() {
 export function rewake(runId: string, byAutoTimer = false) {
   const item = getRun(runId)
   if (!item || !(item.interrupted || item.limited)) throw new ApiError(404, "这次唤起不是被重启或额度打断的，或者记录已经不在了")
+  if (item.purpose === "workflow") throw new ApiError(409, "请在工作流里重试这个节点")
   if (item.resumedAt) throw new ApiError(409, `${item.agentName} 已经重新叫醒过了`)
   if (!item.project) throw new ApiError(400, "这次唤起没记下项目，叫不回去")
   return inProject(item.project, () => {

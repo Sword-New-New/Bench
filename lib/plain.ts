@@ -142,9 +142,9 @@ function fileOf(input: unknown) {
 }
 
 // The sentence the client gave the tool call itself (Claude's `description`
-// on a command): what it is for, in the author's words.
+// or Antigravity's `toolSummary` on a command): what it is for, in the author's words.
 export function toolWhy(input: unknown) {
-  const why = field(input, "description")
+  const why = field(input, "description") ?? field(input, "toolSummary")
   if (!why) return undefined
   const line = why.replace(/\s+/g, " ")
   return line.length > 120 ? `${line.slice(0, 120)}…` : line

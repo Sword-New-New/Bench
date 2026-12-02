@@ -27,7 +27,7 @@ type Choice = { id: string; label: string; note?: string }
 
 const DEFAULT = "__default"
 
-type Found = { models: Choice[]; fallback: string | null; efforts?: string[] }
+type Found = { models: Choice[]; fallback: string | null; efforts?: string[]; speeds?: string[] }
 
 const EFFORT_LABEL: Record<string, string> = {
   minimal: "minimal · 极简",
@@ -36,6 +36,36 @@ const EFFORT_LABEL: Record<string, string> = {
   high: "high · 多想",
   xhigh: "xhigh · 深想",
   max: "max · 最深",
+}
+
+const SPEED_LABEL: Record<string, Record<string, string>> = {
+  claude: {
+    fast: "Fast · 快速模式",
+    off: "关闭 · 标准速度",
+  },
+  codex: {
+    fast: "Fast · 更快",
+    ultrafast: "Ultrafast · 极速",
+    off: "关闭 · 标准速度",
+  },
+}
+
+function speedHint(kind: string | null, speed: string): { text: string; warn: boolean } | null {
+  if (kind === "claude") {
+    if (speed === "fast") return { text: "需要 API / 积分余额（按额外用量计费，不走普通订阅额度）。", warn: true }
+    return { text: "开启快速模式需要 API / 积分余额。", warn: false }
+  }
+  if (kind === "codex") {
+    if (speed === "ultrafast") {
+      return {
+        text: "可能消耗更多额度；仅 $200/$500 订阅可用，无权限时传参可能失败（失败时会自动降级重试）。",
+        warn: true,
+      }
+    }
+    if (speed === "fast") return { text: "可能消耗更多额度。", warn: true }
+    return { text: "可选 Fast / Ultrafast 提速，可能消耗更多额度；Ultrafast 仅 $200/$500 订阅可用。", warn: false }
+  }
+  return null
 }
 
 // How much context a seat may hold and at what share of it it compacts by
@@ -231,6 +261,8 @@ export function ModelField({
   onChange,
   effort = "",
   onEffort,
+  speed = "",
+  onSpeed,
   limits = NO_LIMITS,
   onLimits,
   id = "model-field",
@@ -241,6 +273,8 @@ export function ModelField({
   onChange: (value: string) => void
   effort?: string
   onEffort?: (value: string) => void
+  speed?: string
+  onSpeed?: (value: string) => void
   limits?: Limits
   onLimits?: (value: Limits) => void
   id?: string
@@ -248,6 +282,12 @@ export function ModelField({
 }) {
   const { found, refreshing, refresh } = useModelChoices(kind)
   const choices = found?.models ?? null
+  const speeds = found?.speeds ?? []
+  const speedItems = [
+    { value: DEFAULT, label: "默认（随客户端）" },
+    ...speeds.map((tier) => ({ value: tier, label: SPEED_LABEL[kind ?? ""]?.[tier] ?? tier })),
+  ]
+  const hint = speeds.length ? speedHint(kind, speed) : null
   const fallback = found?.fallback?.replace(/^[\w-]+:/, "")
   const listed = choices?.some((choice) => choice.id === value) ?? false
   const [typingCustom, setTypingCustom] = useState(false)
@@ -323,6 +363,28 @@ export function ModelField({
           </Select>
         )}
       </div>
+      {onSpeed && speeds.length ? (
+        <div className="space-y-1.5">
+          <Label htmlFor={`${id}-speed`}>快速模式</Label>
+          <Select items={speedItems} value={speed || DEFAULT} onValueChange={(next) => onSpeed(next === DEFAULT || !next ? "" : next)}>
+            <SelectTrigger id={`${id}-speed`} className="w-full min-w-0 text-sm">
+              <SelectValue className="truncate" />
+            </SelectTrigger>
+            <SelectContent>
+              {speedItems.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {hint ? (
+            <p className={`text-xs leading-5 ${hint.warn ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>
+              {hint.text}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       {advancedMode === "inline" ? advanced : null}
       {advancedMode === "collapsible" ? (
         <AdvancedSection open={advOpen} onToggle={() => setAdvOpen((v) => !v)}>
@@ -337,6 +399,7 @@ export function ModelField({
 export function ModelDialog({ agent, onClose }: { agent: PublicAgent | null; onClose: () => void }) {
   const [value, setValue] = useState("")
   const [effort, setEffort] = useState("")
+  const [speed, setSpeed] = useState("")
   const [limits, setLimits] = useState<Limits>(NO_LIMITS)
   const [sending, setSending] = useState(false)
   const [shown, setShown] = useState<string | null>(null)
@@ -346,6 +409,7 @@ export function ModelDialog({ agent, onClose }: { agent: PublicAgent | null; onC
     setShown(agent?.id ?? null)
     setValue(agent?.modelPick ?? "")
     setEffort(agent?.effortPick ?? "")
+    setSpeed(agent?.speedPick ?? "")
     setLimits(limitsOf(agent))
   }
   const effectiveShown = value || fallback || (agent?.model ?? "")
@@ -353,6 +417,7 @@ export function ModelDialog({ agent, onClose }: { agent: PublicAgent | null; onC
     value === (agent?.modelPick ?? "") &&
     effectiveShown === (agent?.model ?? "") &&
     effort === (agent?.effortPick ?? "") &&
+    speed === (agent?.speedPick ?? "") &&
     limits.window === limitsOf(agent).window &&
     limits.pct === limitsOf(agent).pct
 
@@ -367,6 +432,7 @@ export function ModelDialog({ agent, onClose }: { agent: PublicAgent | null; onC
           action: "model",
           model: value || null,
           effort: effort || null,
+          speed: speed || null,
           window: limits.window ? Number(limits.window) : null,
           compactPct: limits.pct,
         }),
@@ -404,6 +470,8 @@ export function ModelDialog({ agent, onClose }: { agent: PublicAgent | null; onC
             onChange={setValue}
             effort={effort}
             onEffort={setEffort}
+            speed={speed}
+            onSpeed={setSpeed}
             limits={limits}
             onLimits={setLimits}
             id="seat-model"

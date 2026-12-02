@@ -50,11 +50,23 @@ function short(text: string, max = 48) {
 const BENCH: Record<string, string> = {
   bench_say: "在房间里发言",
   bench_inbox: "看房间收件箱",
+  bench_messages: "翻历史消息",
   bench_join: "入座",
+  bench_status: "更新状态",
   bench_summary: "交房间摘要",
   bench_wait: "守着房间",
-  bench_task_update: "更新任务",
-  bench_task_create: "建任务",
+  bench_ask: "向你提问",
+  bench_attach: "发附件",
+  bench_task_update: "更新待办",
+  bench_task_create: "建待办",
+  bench_task: "建待办",
+  bench_step: "更新待办步骤",
+  bench_check: "看待办进度",
+  bench_overview: "看房间概览",
+  bench_memory: "更新长期记忆",
+  bench_peek: "看其他项目",
+  bench_relay: "转达消息",
+  bench_nudge: "催办",
 }
 
 // A short Chinese line for a tool call: 「读 package.json」, 「运行 npm test」.
@@ -301,11 +313,14 @@ export function createParser() {
         const info = obj(step.tool_info)
         const args = obj(info.parameters)
         const ended = step.state !== "ACTIVE"
+        const rawTool = str(info.name) || str(step.tool_name)
+        const toolName = rawTool === "call_mcp_tool" ? str(args.ToolName) || str(args.toolName) || rawTool : rawTool
+        const toolArgs = rawTool === "call_mcp_tool" && args.Arguments ? obj(args.Arguments) : args
         steps.push({
           id: `agy${index}`,
           at: now,
           kind: "tool",
-          title: describe(str(info.name) || str(step.tool_name), args),
+          title: describe(toolName, toolArgs),
           input: show(args),
           output: show(step.output ?? step.result ?? step.error),
           state: !ended ? "running" : step.state === "DONE" ? "done" : "failed",

@@ -8,7 +8,7 @@ import { promisify } from "node:util"
 import { adapterFor, bundledCodex, installed, modelOf, summonPath } from "@/lib/adapters"
 import { checkPct, checkWindow, CONTEXT_KINDS } from "@/lib/context"
 import { cliCommand, dataHome } from "@/lib/platform"
-import { checkEffort, checkPick, dshFlags } from "@/lib/models"
+import { checkEffort, checkPick, checkSpeed, dshFlags } from "@/lib/models"
 import { isNetworkFailure } from "@/lib/netfail"
 import { ApiError } from "@/lib/http"
 import { KINDS } from "@/lib/kinds"
@@ -496,6 +496,7 @@ export async function spawnSession(input: Record<string, unknown>) {
   const role = asText(input.role, 24) || "新会话"
   const pick = checkPick(input.model)
   const effort = checkEffort(kind.id, input.effort)
+  const speed = checkSpeed(kind.id, input.speed)
   const window = CONTEXT_KINDS.includes(kind.id) ? checkWindow(input.window) : undefined
   const compactPct = CONTEXT_KINDS.includes(kind.id) ? checkPct(input.compactPct) : undefined
   const task = asText(input.task, 4000)
@@ -527,6 +528,7 @@ export async function spawnSession(input: Record<string, unknown>) {
     model,
     modelPick: pick,
     effortPick: effort,
+    speedPick: speed,
     windowPick: window,
     compactPct,
     agentName: kind.id,
@@ -561,6 +563,7 @@ export async function rebindSession(agentId: string, input: Record<string, unkno
 
   const pick = checkPick(input.model)
   const effort = checkEffort(kindId, input.effort)
+  const speed = checkSpeed(kindId, input.speed)
   const fromRunId = asText(input.fromRunId, 64) || undefined
   const task = asText(input.task, 4000)
 
@@ -596,6 +599,7 @@ export async function rebindSession(agentId: string, input: Record<string, unkno
     model,
     modelPick: pick,
     effortPick: effort,
+    speedPick: speed,
     workdir: dir,
     fromRunId,
   })

@@ -1,10 +1,23 @@
 "use client"
 
-import { createContext, Fragment, useContext, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react"
-import { Check, Copy, Square, SquareCheck } from "lucide-react"
+import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react"
+import { createPortal } from "react-dom"
+import { Check, Copy, ExternalLink, FileText, Film, Folder, FolderOpen, Image as ImageIcon, Music, Square, SquareCheck } from "lucide-react"
+import { toast } from "sonner"
 
-import { goto, openFile, showCommit, useTaskTitle } from "@/components/room/refs"
-import { fileTarget, parseInline, parseMarkdown, refOf, safeHref, splitRefs, type Block, type Inline, type Ref } from "@/lib/markdown"
+import { goto, openFile, showCommit, useProjectDir, useTaskTitle } from "@/components/room/refs"
+import {
+  fileTarget,
+  parseInline,
+  parseMarkdown,
+  refOf,
+  resolveFilePaths,
+  safeHref,
+  splitRefs,
+  type Block,
+  type Inline,
+  type Ref,
+} from "@/lib/markdown"
 import { copyText, isShell, splitMentions } from "@/lib/text"
 
 // A message drawn from its Markdown (lib/markdown.ts): sizes stay close to
@@ -16,12 +29,48 @@ type Tone = "ink" | "inverse"
 
 // Who wrote the message: a relative path in it is looked up in their folder first.
 const From = createContext<string | undefined>(undefined)
+// Directories mentioned in the same message, passed as lookup hints for bare filenames.
+const DirHints = createContext<string[]>([])
+
+function extractDirHints(text: string): string[] {
+  const seen = new Set<string>()
+  const hints: string[] = []
+  const push = (dir: string) => {
+    const clean = dir.trim().replace(/\/+$/, "")
+    if (!clean || clean === "." || seen.has(clean) || hints.length >= 12) return
+    seen.add(clean)
+    hints.push(clean)
+  }
+  const collect = (rawPath: string) => {
+    const norm = rawPath.trim().replace(/\\/g, "/")
+    if (!norm.includes("/")) return
+    if (norm.endsWith("/")) {
+      push(norm)
+      return
+    }
+    const slash = norm.lastIndexOf("/")
+    const last = norm.slice(slash + 1)
+    if (last && !last.includes(".")) push(norm)
+    if (slash > 0) push(norm.slice(0, slash))
+  }
+  for (const match of text.matchAll(/`([^`\n]{2,260})`/g)) {
+    const target = fileTarget(match[1])
+    if (target?.kind === "file") collect(target.path)
+  }
+  for (const part of splitRefs(text)) {
+    if (part.ref?.kind === "file") collect(part.ref.path)
+  }
+  return hints
+}
 
 export function Markdown({ text, names, tone = "ink", from }: { text: string; names: string[]; tone?: Tone; from?: string }) {
   const tree = useMemo(() => parseMarkdown(text), [text])
+  const hints = useMemo(() => extractDirHints(text), [text])
   return (
     <From.Provider value={from}>
-      <Blocks blocks={tree} names={names} tone={tone} />
+      <DirHints.Provider value={hints}>
+        <Blocks blocks={tree} names={names} tone={tone} />
+      </DirHints.Provider>
     </From.Provider>
   )
 }
@@ -143,6 +192,9 @@ function Inlines({ nodes, names, tone, inLink = false }: { nodes: Inline[]; name
             return inLink ? <Fragment key={index}>{node.v}</Fragment> : <Words key={index} text={node.v} names={names} tone={tone} />
           case "code": {
             const ref = inLink ? null : refOf(node.v)
+            if (ref?.kind === "file") {
+              return <FileRefChip key={index} target={ref} tone={tone} />
+            }
             if (ref) {
               return (
                 <RefLink key={index} target={ref} tone={tone}>
@@ -180,11 +232,13 @@ function Inlines({ nodes, names, tone, inLink = false }: { nodes: Inline[]; name
           case "link": {
             const href = safeHref(node.href)
             const file = href ? null : fileTarget(node.href)
-            if (file) {
+            if (file?.kind === "file") {
+              const plain = node.c.length === 1 && node.c[0].t === "text" ? node.c[0].v.trim() : ""
+              const custom = plain && plain !== file.path && !plain.startsWith("/") && !plain.startsWith("~/")
               return (
-                <RefLink key={index} target={file} tone={tone}>
-                  <Inlines nodes={node.c} names={names} tone={tone} inLink />
-                </RefLink>
+                <FileRefChip key={index} target={file} tone={tone}>
+                  {custom ? <Inlines nodes={node.c} names={names} tone={tone} inLink /> : undefined}
+                </FileRefChip>
               )
             }
             // Another link the page can't open: the text, with where it
@@ -220,7 +274,9 @@ function Words({ text, names, tone }: { text: string; names: string[]; tone: Ton
   return (
     <>
       {parts.map((part, index) =>
-        part.ref ? (
+        part.ref?.kind === "file" ? (
+          <FileRefChip key={index} target={part.ref} tone={tone} />
+        ) : part.ref ? (
           <RefLink key={index} target={part.ref} tone={tone}>
             {part.text}
           </RefLink>
@@ -232,17 +288,267 @@ function Words({ text, names, tone }: { text: string; names: string[]; tone: Ton
   )
 }
 
+async function writeClipboard(value: string) {
+  try {
+    await navigator.clipboard.writeText(value)
+    return true
+  } catch {
+    try {
+      const area = document.createElement("textarea")
+      area.value = value
+      area.style.position = "fixed"
+      area.style.opacity = "0"
+      document.body.appendChild(area)
+      area.select()
+      const ok = document.execCommand("copy")
+      area.remove()
+      return ok
+    } catch {
+      return false
+    }
+  }
+}
+
+const FILE_BADGE: Record<string, { label: string; color: string }> = {
+  js: { label: "JS", color: "text-amber-500 dark:text-amber-400" },
+  mjs: { label: "JS", color: "text-amber-500 dark:text-amber-400" },
+  cjs: { label: "JS", color: "text-amber-500 dark:text-amber-400" },
+  jsx: { label: "JSX", color: "text-amber-500 dark:text-amber-400" },
+  ts: { label: "TS", color: "text-sky-600 dark:text-sky-400" },
+  tsx: { label: "TSX", color: "text-sky-600 dark:text-sky-400" },
+  py: { label: "PY", color: "text-yellow-600 dark:text-yellow-400" },
+  json: { label: "{}", color: "text-amber-600 dark:text-amber-400" },
+  md: { label: "MD", color: "text-sky-600 dark:text-sky-300" },
+  mdx: { label: "MD", color: "text-sky-600 dark:text-sky-300" },
+  sh: { label: "SH", color: "text-emerald-600 dark:text-emerald-400" },
+  bash: { label: "SH", color: "text-emerald-600 dark:text-emerald-400" },
+  zsh: { label: "SH", color: "text-emerald-600 dark:text-emerald-400" },
+  bat: { label: "BAT", color: "text-emerald-600 dark:text-emerald-400" },
+  ps1: { label: "PS", color: "text-sky-600 dark:text-sky-400" },
+  css: { label: "#", color: "text-indigo-500 dark:text-indigo-400" },
+  scss: { label: "#", color: "text-pink-500 dark:text-pink-400" },
+  less: { label: "#", color: "text-indigo-500 dark:text-indigo-400" },
+  html: { label: "<>", color: "text-orange-600 dark:text-orange-400" },
+  htm: { label: "<>", color: "text-orange-600 dark:text-orange-400" },
+  xml: { label: "<>", color: "text-orange-600 dark:text-orange-400" },
+  yml: { label: "YML", color: "text-violet-600 dark:text-violet-400" },
+  yaml: { label: "YML", color: "text-violet-600 dark:text-violet-400" },
+  toml: { label: "TML", color: "text-violet-600 dark:text-violet-400" },
+  sql: { label: "SQL", color: "text-cyan-600 dark:text-cyan-400" },
+  sqlite: { label: "DB", color: "text-cyan-600 dark:text-cyan-400" },
+  db: { label: "DB", color: "text-cyan-600 dark:text-cyan-400" },
+  rs: { label: "RS", color: "text-orange-600 dark:text-orange-400" },
+  go: { label: "GO", color: "text-cyan-600 dark:text-cyan-400" },
+  gd: { label: "GD", color: "text-sky-600 dark:text-sky-400" },
+  tscn: { label: "GD", color: "text-sky-600 dark:text-sky-400" },
+  tres: { label: "GD", color: "text-sky-600 dark:text-sky-400" },
+  vue: { label: "V", color: "text-emerald-600 dark:text-emerald-400" },
+  svelte: { label: "SV", color: "text-orange-600 dark:text-orange-400" },
+}
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"])
+const VIDEO_EXTS = new Set(["mp4", "webm", "mov"])
+const AUDIO_EXTS = new Set(["mp3", "wav", "ogg"])
+const PATH_MENU_EVENT = "bench:path-menu-open"
+
+function FileGlyph({ ext, isDir, inverse }: { ext: string; isDir: boolean; inverse: boolean }) {
+  if (isDir) {
+    return (
+      <Folder
+        aria-hidden
+        className={`inline-block size-[0.9em] shrink-0 -translate-y-[0.06em] ${inverse ? "text-white/85" : "text-amber-500 dark:text-amber-400"}`}
+      />
+    )
+  }
+  const badge = FILE_BADGE[ext]
+  if (badge) {
+    return (
+      <span
+        aria-hidden
+        className={`inline-block shrink-0 font-mono text-[0.68em] leading-none font-bold tracking-tight select-none ${inverse ? "text-white/90" : badge.color}`}
+      >
+        {badge.label}
+      </span>
+    )
+  }
+  if (IMAGE_EXTS.has(ext)) {
+    return <ImageIcon aria-hidden className={`inline-block size-[0.9em] shrink-0 -translate-y-[0.06em] ${inverse ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`} />
+  }
+  if (VIDEO_EXTS.has(ext)) {
+    return <Film aria-hidden className={`inline-block size-[0.9em] shrink-0 -translate-y-[0.06em] ${inverse ? "text-white/85" : "text-violet-600 dark:text-violet-400"}`} />
+  }
+  if (AUDIO_EXTS.has(ext)) {
+    return <Music aria-hidden className={`inline-block size-[0.9em] shrink-0 -translate-y-[0.06em] ${inverse ? "text-white/85" : "text-pink-600 dark:text-pink-400"}`} />
+  }
+  return <FileText aria-hidden className={`inline-block size-[0.9em] shrink-0 -translate-y-[0.06em] ${inverse ? "text-white/80" : "text-muted-foreground"}`} />
+}
+
+function FileRefChip({
+  target,
+  tone,
+  children,
+}: {
+  target: Extract<Ref, { kind: "file" }>
+  tone: Tone
+  children?: ReactNode
+}) {
+  const from = useContext(From)
+  const hints = useContext(DirHints)
+  const projectDir = useProjectDir()
+  const resolved = useMemo(() => resolveFilePaths(target.path, target.line, projectDir), [target.path, target.line, projectDir])
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const tokenRef = useRef<symbol | null>(null)
+  const inverse = tone === "inverse"
+
+  useEffect(() => {
+    if (!menu) return
+    const close = () => setMenu(null)
+    const onPointerDown = (event: PointerEvent) => {
+      if (menuRef.current?.contains(event.target as Node)) return
+      close()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close()
+    }
+    const onOtherMenu = (event: Event) => {
+      if ((event as CustomEvent<symbol>).detail !== tokenRef.current) close()
+    }
+    window.addEventListener("pointerdown", onPointerDown, true)
+    window.addEventListener("keydown", onKeyDown)
+    window.addEventListener("scroll", close, true)
+    window.addEventListener("resize", close)
+    window.addEventListener(PATH_MENU_EVENT, onOtherMenu)
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true)
+      window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("scroll", close, true)
+      window.removeEventListener("resize", close)
+      window.removeEventListener(PATH_MENU_EVENT, onOtherMenu)
+    }
+  }, [menu])
+
+  const open = (event: MouseEvent) => {
+    void openFile(target.path, target.line, from, event.ctrlKey || event.metaKey, hints)
+  }
+
+  const onContextMenu = (event: MouseEvent) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const token = Symbol("path-menu")
+    tokenRef.current = token
+    window.dispatchEvent(new CustomEvent(PATH_MENU_EVENT, { detail: token }))
+    const width = 232
+    const height = 176
+    const x = Math.min(Math.max(8, event.clientX), Math.max(8, window.innerWidth - width - 8))
+    const y = Math.min(Math.max(8, event.clientY), Math.max(8, window.innerHeight - height - 8))
+    setMenu({ x, y })
+  }
+
+  const copyPath = async (value: string | null, label: string) => {
+    setMenu(null)
+    if (!value) return
+    const ok = await writeClipboard(value)
+    if (ok) toast.success(`已复制${label}`)
+    else toast.error("复制失败")
+  }
+
+  const fullDisplay = `${resolved.absolute ?? target.path}${target.line ? `:${target.line}` : ""}`
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={open}
+        onContextMenu={onContextMenu}
+        title={`${fullDisplay}\n左键在文件夹显示 · Ctrl+左键用编辑器打开 · 右键复制路径`}
+        className={`inline-flex max-w-full cursor-pointer items-baseline gap-1 rounded px-1 py-px align-baseline text-left transition-colors [overflow-wrap:anywhere] ${
+          inverse
+            ? "text-white/95 underline decoration-white/40 underline-offset-2 hover:bg-white/15"
+            : "text-sky-700 hover:bg-sky-500/10 hover:text-sky-600 dark:text-sky-400 dark:hover:bg-sky-400/12 dark:hover:text-sky-300"
+        }`}
+      >
+        <FileGlyph ext={resolved.ext} isDir={resolved.isDir} inverse={inverse} />
+        <span className="min-w-0 font-normal [overflow-wrap:anywhere]">{children ?? resolved.label}</span>
+      </button>
+      {menu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={menuRef}
+              role="menu"
+              style={{ left: menu.x, top: menu.y }}
+              onContextMenu={(e) => e.preventDefault()}
+              className="fixed z-50 w-58 overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            >
+              <div className="truncate px-2 py-1 font-mono text-[11px] text-muted-foreground" title={fullDisplay}>
+                {fullDisplay}
+              </div>
+              <div className="my-1 h-px bg-border" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!resolved.absolute}
+                onClick={() => void copyPath(resolved.absolute, "绝对路径")}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Copy className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate">复制绝对路径</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!resolved.relative}
+                onClick={() => void copyPath(resolved.relative, "相对路径")}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Copy className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate">复制相对路径</span>
+              </button>
+              <div className="my-1 h-px bg-border" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenu(null)
+                  void openFile(target.path, target.line, from, false, hints)
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+              >
+                <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>在文件夹中显示</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenu(null)
+                  void openFile(target.path, target.line, from, true, hints)
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+              >
+                <ExternalLink className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>在编辑器中打开</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  )
+}
+
 const REF_TITLE = { message: "跳到这条消息", task: "在待办里看", commit: "看这个提交", file: "在文件夹里显示，Ctrl 点开编辑器" }
 
 // An id, file or commit in a message, as a quiet link: dotted underline, so a
 // reply full of file names doesn't turn blue all over.
 function RefLink({ target, tone, children }: { target: Ref; tone: Tone; children: ReactNode }) {
   const from = useContext(From)
+  const hints = useContext(DirHints)
   const taskTitle = useTaskTitle(target.kind === "task" ? target.id : undefined)
   const open = (event: MouseEvent) => {
     if (target.kind === "message" || target.kind === "task") goto(target.kind, target.id)
     else if (target.kind === "commit") showCommit(target.hash, from)
-    else if (target.kind === "file") void openFile(target.path, target.line, from, event.ctrlKey || event.metaKey)
+    else if (target.kind === "file") void openFile(target.path, target.line, from, event.ctrlKey || event.metaKey, hints)
   }
   const where =
     target.kind === "file" ? `${target.path}${target.line ? `:${target.line}` : ""}` : target.kind === "task" && taskTitle ? target.id : ""

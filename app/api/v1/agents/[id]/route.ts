@@ -3,7 +3,7 @@ import { ApiError, asRecord, handle, json, readBody } from "@/lib/http"
 import { listRuns } from "@/lib/runs"
 import { adapterFor, modelOf } from "@/lib/adapters"
 import { checkPct, checkWindow } from "@/lib/context"
-import { checkEffort, checkPick } from "@/lib/models"
+import { checkEffort, checkPick, checkSpeed } from "@/lib/models"
 import {
   agentState,
   currentProjectInfo,
@@ -95,13 +95,14 @@ export async function POST(request: Request, ctx: RouteContext<"/api/v1/agents/[
         inSeat(id, () => {
           const kind = agentState(id)?.agentName ?? ""
           const effort = checkEffort(kind, body.effort)
+          const speed = body.speed === undefined ? undefined : checkSpeed(kind, body.speed)
           const window = checkWindow(body.window)
           const pct = checkPct(body.compactPct)
           const adapter = adapterFor(kind)
           // Back to the default: say what that is, where the room can tell.
           const fallback = kind === "claude" ? "Claude Code" : (adapter && modelOf(adapter)) || agentState(id)?.model || ""
           const shown = pick ?? fallback
-          return setSeatModel(id, pick, shown, effort, window, pct)
+          return setSeatModel(id, pick, shown, effort, window, pct, speed)
         }),
       )
     }

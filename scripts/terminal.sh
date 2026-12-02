@@ -27,6 +27,10 @@ case "$kind" in
     fi
     [[ -n "${BENCH_MODEL:-}" ]] && model=(--model "$BENCH_MODEL")
     [[ -n "${BENCH_EFFORT:-}" ]] && model+=(--effort "$BENCH_EFFORT")
+    case "${BENCH_SPEED:-}" in
+      fast) model+=(--settings '{"fastMode":true}') ;;
+      off) export CLAUDE_CODE_DISABLE_FAST_MODE=1; model+=(--settings '{"fastMode":false}') ;;
+    esac
     # Where its context compacts by itself, if the user set one; beats settings files.
     [[ "${BENCH_COMPACT_WINDOW:-}" =~ ^[0-9]+$ ]] && export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$BENCH_COMPACT_WINDOW"
     file="$(ls "$HOME"/.claude/projects/*/"$session".jsonl 2>/dev/null | head -1 || true)"
@@ -60,6 +64,11 @@ case "$kind" in
     [[ -n "$bin" && -x "$bin" ]] || { echo "找不到 codex 可执行文件" >&2; exit 127; }
     [[ -n "${BENCH_MODEL:-}" ]] && model=(-m "$BENCH_MODEL")
     [[ -n "${BENCH_EFFORT:-}" ]] && model+=(-c "model_reasoning_effort=\"$BENCH_EFFORT\"")
+    case "${BENCH_SPEED:-}" in
+      fast) model+=(-c 'service_tier="priority"') ;;
+      ultrafast) model+=(-c 'service_tier="ultrafast"') ;;
+      off) model+=(-c 'service_tier="default"') ;;
+    esac
     [[ "${BENCH_CONTEXT_WINDOW:-}" =~ ^[0-9]+$ ]] && model+=(-c "model_context_window=$BENCH_CONTEXT_WINDOW")
     [[ "${BENCH_COMPACT_WINDOW:-}" =~ ^[0-9]+$ ]] && model+=(-c "model_auto_compact_token_limit=$BENCH_COMPACT_WINDOW")
     file="$(find "$HOME/.codex/sessions" -name "rollout-*-$session.jsonl" 2>/dev/null | head -1 || true)"

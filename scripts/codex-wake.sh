@@ -63,6 +63,11 @@ fi
 if [[ -n "${BENCH_EFFORT:-}" ]]; then
   pick+=(-c "model_reasoning_effort=\"$BENCH_EFFORT\"")
 fi
+case "${BENCH_SPEED:-}" in
+  fast) pick+=(-c 'service_tier="priority"') ;;
+  ultrafast) pick+=(-c 'service_tier="ultrafast"') ;;
+  off) pick+=(-c 'service_tier="default"') ;;
+esac
 # Explicit context window and auto-compact point, if the user set them (lib/context.ts).
 if [[ "${BENCH_CONTEXT_WINDOW:-}" =~ ^[0-9]+$ ]]; then
   pick+=(-c "model_context_window=$BENCH_CONTEXT_WINDOW")

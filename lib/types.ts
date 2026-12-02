@@ -12,6 +12,8 @@ export type PublicAgent = {
   modelPick?: string
   // How hard it thinks (Claude, Codex, CodeBuddy/WorkBuddy); unset, the default.
   effortPick?: string
+  // Fast mode tier (Claude: fast|off; Codex: fast|ultrafast|off); unset, follow client default.
+  speedPick?: string
   // The most context it may hold, in tokens, and at what percent of that it
   // compacts by itself (lib/context.ts); unset, the model's and client's own.
   windowPick?: number
@@ -32,6 +34,9 @@ export type PublicAgent = {
   standby: boolean
   // The wake it is in the middle of; its steps are at /api/v1/runs/<id>.
   runId?: string
+  // Latest live step line of the active wake (independent of seat.doing so an
+  // agent reporting its overall plan via bench_status does not freeze the bubble).
+  liveStep?: string
   // When that wake started, and when its latest step began: the drawer keeps
   // seats in the order they started, and says how long a step has been going.
   runStartedAt?: number
@@ -136,6 +141,7 @@ export type SeatBinding = {
   model: string
   modelPick?: string
   effortPick?: string
+  speedPick?: string
   workdir?: string
   switchedAt: number
   reason?: string

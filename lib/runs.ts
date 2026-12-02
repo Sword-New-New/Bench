@@ -23,9 +23,23 @@ const MAX_BODY = 12_000
 
 type RunsGlobal = typeof globalThis & {
   __benchActiveRuns?: Map<string, Run>
+  __benchRunLive?: Map<string, string>
   __benchRunsBooted?: boolean
   // Legacy field from before SQLite migration, inspected if hot-reloading mid-run.
   __benchRuns?: Run[]
+}
+
+function liveLineMap(): Map<string, string> {
+  const g = globalThis as RunsGlobal
+  return (g.__benchRunLive ??= new Map())
+}
+
+export function setRunLive(runId: string, line: string) {
+  liveLineMap().set(runId, line)
+}
+
+export function getRunLive(runId: string) {
+  return liveLineMap().get(runId)
 }
 
 function liveMap(): Map<string, Run> {
@@ -150,6 +164,7 @@ export function endRun(run: Run, state: "done" | "failed", note?: string, noteOu
     })
   }
   liveMap().delete(run.id)
+  liveLineMap().delete(run.id)
   dbSaveRunMeta(run)
 }
 

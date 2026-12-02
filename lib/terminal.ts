@@ -68,6 +68,7 @@ export function openTerminal(agentId: string, cols?: unknown, rows?: unknown) {
     ...(agent.workdir ? { BENCH_NEW_DIR: agent.workdir } : {}),
     ...(agent.modelPick ? { BENCH_MODEL: agent.modelPick } : {}),
     ...(agent.effortPick ? { BENCH_EFFORT: agent.effortPick } : {}),
+    ...(agent.speedPick ? { BENCH_SPEED: agent.speedPick } : {}),
     ...compactEnv(agent),
   })
   // A room started from inside a Claude Code session hands down the markers of

@@ -1,5 +1,6 @@
 import { Fragment, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
-import { ArrowRight, Check, ChevronDown, ChevronsUpDown, ListTree, Loader2, Reply, Search, Square, Undo2, X, Zap } from "lucide-react"
+import { createPortal } from "react-dom"
+import { ArrowRight, Check, ChevronDown, ChevronsUpDown, ListTree, Loader2, Reply, Search, SlidersHorizontal, Square, Undo2, X, Zap } from "lucide-react"
 import { toast } from "sonner"
 
 import { deskSeat, FrontWelcome } from "@/components/room/front"
@@ -45,6 +46,7 @@ export function Thread({
   onOpenTask,
   onOpenRun,
   onStop,
+  onModel,
   onRewake,
   onMention,
   onExample,
@@ -76,6 +78,8 @@ export function Thread({
   onOpenRun: (runId: string) => void
   // The stop button on a working seat's bubble.
   onStop?: (agent: PublicAgent) => void
+  // Open full model settings dialog for a seat.
+  onModel?: (agent: PublicAgent) => void
   // Wake again a seat a restart cut off.
   onRewake: (runId: string) => void
   // Clicking an avatar @-mentions that seat in the composer.
@@ -648,7 +652,7 @@ export function Thread({
               </Fragment>
             )
           })}
-          <LiveDrawer agents={live} onOpenRun={onOpenRun} onStop={onStop} onMention={onMention} desk={front} />
+          <LiveDrawer agents={live} onOpenRun={onOpenRun} onStop={onStop} onModel={onModel} onMention={onMention} desk={front} />
         </div>
       </div>
     </div>
@@ -1334,9 +1338,14 @@ function useNow(on: boolean) {
   return now
 }
 
+function liveActivity(agent: PublicAgent) {
+  if (agent.status === "blocked" && agent.doing) return agent.doing
+  return agent.liveStep || agent.doing || "在想…"
+}
+
 function quietFor(agent: PublicAgent, now: number) {
   // 「还没开始回应，已等 …」 already counts by itself.
-  if (!agent.stepAt || !now || agent.doing.includes("已等")) return ""
+  if (!agent.stepAt || !now || liveActivity(agent).includes("已等")) return ""
   const ms = now - agent.stepAt
   if (ms < QUIET_MS) return ""
   const sec = Math.floor(ms / 1000)
@@ -1630,12 +1639,14 @@ function LiveDrawer({
   agents: real,
   onOpenRun,
   onStop,
+  onModel,
   onMention,
   desk = false,
 }: {
   agents: PublicAgent[]
   onOpenRun: (runId: string) => void
   onStop?: (agent: PublicAgent) => void
+  onModel?: (agent: PublicAgent) => void
   onMention: (name: string) => void
   // The front desk: its seat only reads, so no 「给全权」.
   desk?: boolean
@@ -1652,7 +1663,7 @@ function LiveDrawer({
     .sort((a, b) => (a.runStartedAt ?? 0) - (b.runStartedAt ?? 0))
     .map((agent) => (
       <Leaving key={agent.id} leaving={leavingIds.has(agent.id)} color={seatLook(agent).color}>
-        <LiveRun agent={agent} onOpenRun={onOpenRun} onStop={onStop} onMention={onMention} desk={desk} />
+        <LiveRun agent={agent} onOpenRun={onOpenRun} onStop={onStop} onModel={onModel} onMention={onMention} desk={desk} />
       </Leaving>
     ))
   if (agents.length === 0 && gone.length === 0) return null
@@ -1685,7 +1696,7 @@ function LiveDrawer({
             {agents.slice(0, 2).map((agent) => (
               <span key={agent.id} className="flex min-w-0 max-w-1/2 gap-1">
                 <span className="min-w-0 truncate">
-                  <span className="font-medium text-foreground/80">{agent.name}</span>：{agent.doing || "在想…"}
+                  <span className="font-medium text-foreground/80">{agent.name}</span>：{liveActivity(agent)}
                 </span>
                 <Quiet agent={agent} now={now} />
               </span>
@@ -1705,22 +1716,372 @@ function LiveDrawer({
   )
 }
 
+type LiveModelCatalog = {
+  models: { id: string; label: string; note?: string }[]
+  fallback: string | null
+  efforts?: string[]
+  speeds?: string[]
+}
+const liveCatalogCache = new Map<string, LiveModelCatalog>()
+
+const QUICK_SPEED_LABEL: Record<string, string> = {
+  fast: "Fast",
+  ultrafast: "Ultrafast",
+  off: "标准",
+}
+
+function LiveModelTag({
+  agent,
+  color,
+  onOpenFull,
+}: {
+  agent: PublicAgent
+  color: string
+  onOpenFull?: (agent: PublicAgent) => void
+}) {
+  const model = (agent.modelPick || agent.model || "").trim()
+  const effort = agent.effortPick?.trim() || ""
+  const speed = agent.speedPick || ""
+  const editable = Boolean(agent.agentName && !agent.demo)
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+  const [catalog, setCatalog] = useState<LiveModelCatalog | null>(() =>
+    agent.agentName ? (liveCatalogCache.get(agent.agentName) ?? null) : null,
+  )
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open || !agent.agentName) return
+    const cached = liveCatalogCache.get(agent.agentName)
+    if (cached) {
+      setCatalog(cached)
+      return
+    }
+    let stop = false
+    setLoading(true)
+    api<LiveModelCatalog>(`/api/v1/models?kind=${encodeURIComponent(agent.agentName)}`)
+      .then((data) => {
+        liveCatalogCache.set(agent.agentName, data)
+        if (!stop) setCatalog(data)
+      })
+      .catch(() => {
+        if (!stop) setCatalog({ models: [], fallback: null, efforts: [], speeds: [] })
+      })
+      .finally(() => {
+        if (!stop) setLoading(false)
+      })
+    return () => {
+      stop = true
+    }
+  }, [open, agent.agentName])
+
+  useEffect(() => {
+    if (!open) return
+    const close = () => setOpen(false)
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (panelRef.current?.contains(target) || triggerRef.current?.contains(target)) return
+      close()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close()
+    }
+    window.addEventListener("pointerdown", onPointerDown, true)
+    window.addEventListener("keydown", onKeyDown)
+    window.addEventListener("resize", close)
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true)
+      window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("resize", close)
+    }
+  }, [open])
+
+  if (!model || model === "未填模型") return null
+
+  const isUltra = speed === "ultrafast"
+  const isFast = speed === "fast" || isUltra
+  const speedNote = isUltra ? "Ultrafast" : speed === "fast" ? "Fast" : speed === "off" ? "标准速度" : ""
+  const tip = [
+    model,
+    effort ? `思考强度 ${effort}` : "",
+    speedNote,
+    editable ? "点击切换（下一轮生效）" : "",
+  ]
+    .filter(Boolean)
+    .join(" / ")
+
+  const toggleOpen = () => {
+    if (!editable) return
+    if (open) {
+      setOpen(false)
+      return
+    }
+    const rect = triggerRef.current?.getBoundingClientRect()
+    if (rect) {
+      const width = 272
+      const estHeight = 320
+      const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - width - 8))
+      const below = rect.bottom + 6
+      const top = below + estHeight > window.innerHeight - 8 ? Math.max(8, rect.top - estHeight - 6) : below
+      setPos({ left, top })
+    }
+    setOpen(true)
+  }
+
+  const applyChange = async (patch: { model?: string | null; effort?: string | null; speed?: string | null }) => {
+    if (saving) return
+    const nextModel = patch.model !== undefined ? patch.model : (agent.modelPick ?? null)
+    const nextEffort = patch.effort !== undefined ? patch.effort : (agent.effortPick ?? null)
+    const nextSpeed = patch.speed !== undefined ? patch.speed : (agent.speedPick ?? null)
+    setSaving(true)
+    try {
+      await api(`/api/v1/agents/${agent.id}`, {
+        method: "POST",
+        body: JSON.stringify({
+          as: "human",
+          action: "model",
+          model: nextModel,
+          effort: nextEffort,
+          speed: nextSpeed,
+          window: agent.windowPick ?? null,
+          compactPct: agent.compactPct ?? null,
+        }),
+      })
+      toast.success("已切换，下一轮生效")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "切换失败")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const badgeInner = (
+    <>
+      {isFast ? (
+        <Zap
+          aria-hidden
+          className={`size-2.5 shrink-0 fill-current ${isUltra ? "text-amber-500 dark:text-amber-400" : ""}`}
+          style={isUltra ? undefined : { color }}
+        />
+      ) : (
+        <span aria-hidden className="size-1.5 shrink-0 rounded-full opacity-85" style={{ backgroundColor: color }} />
+      )}
+      <span className="truncate">{model}</span>
+      {effort ? (
+        <>
+          <span
+            aria-hidden
+            className="mx-0.5 h-2.5 w-px shrink-0"
+            style={{ backgroundColor: `color-mix(in srgb, ${color} 30%, transparent)` }}
+          />
+          <span className="shrink-0 text-[0.625rem] font-normal text-muted-foreground">{effort}</span>
+        </>
+      ) : null}
+      {editable ? <ChevronDown aria-hidden className={`size-2.5 shrink-0 opacity-60 transition-transform ${open ? "rotate-180" : ""}`} /> : null}
+    </>
+  )
+
+  const badgeStyle: CSSProperties = {
+    backgroundColor: `color-mix(in srgb, ${color} ${open ? "18%" : "11%"}, transparent)`,
+    borderColor: `color-mix(in srgb, ${color} ${open ? "44%" : "28%"}, transparent)`,
+  }
+
+  if (!editable) {
+    return (
+      <span
+        title={tip}
+        className="inline-flex max-w-[18rem] items-center gap-1 rounded-md border px-1.5 py-px text-[0.6875rem] leading-4 font-medium tracking-[-0.01em] text-foreground/85 select-none"
+        style={badgeStyle}
+      >
+        {badgeInner}
+      </span>
+    )
+  }
+
+  const models = catalog?.models ?? []
+  const efforts = catalog?.efforts ?? []
+  const speeds = catalog?.speeds ?? []
+  const fallbackName = catalog?.fallback?.replace(/^[\w-]+:/, "")
+  const curModel = agent.modelPick ?? ""
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        title={tip}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={toggleOpen}
+        className="inline-flex max-w-[18rem] cursor-pointer items-center gap-1 rounded-md border px-1.5 py-px text-[0.6875rem] leading-4 font-medium tracking-[-0.01em] text-foreground/85 transition-[background-color,border-color] select-none hover:text-foreground"
+        style={badgeStyle}
+      >
+        {badgeInner}
+      </button>
+      {open && pos && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={panelRef}
+              style={{ left: pos.left, top: pos.top }}
+              className="fixed z-50 w-68 overflow-hidden rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-lg"
+            >
+              <div className="mb-1.5 flex items-center justify-between px-1">
+                <span className="text-[0.6875rem] font-medium text-foreground">快速切换</span>
+                <span className="text-[0.625rem] text-muted-foreground">
+                  {saving ? "保存中…" : "下一轮生效"}
+                </span>
+              </div>
+
+              {loading && !catalog ? (
+                <div className="flex items-center gap-1.5 px-1 py-3 text-xs text-muted-foreground">
+                  <Loader2 className="size-3 animate-spin" />
+                  读取模型列表…
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div>
+                    <div className="mb-1 px-1 text-[0.625rem] font-medium text-muted-foreground">模型</div>
+                    <div className="max-h-36 space-y-0.5 overflow-y-auto pr-0.5">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void applyChange({ model: null })}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors hover:bg-accent disabled:opacity-50 ${
+                          curModel === "" ? "bg-accent/70 font-medium text-foreground" : "text-foreground/85"
+                        }`}
+                      >
+                        <span className="truncate">{fallbackName ? `默认（${fallbackName}）` : "默认（随客户端）"}</span>
+                        {curModel === "" ? <Check className="size-3 shrink-0 text-primary" /> : null}
+                      </button>
+                      {models.map((item) => {
+                        const active = curModel === item.id
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={saving}
+                            onClick={() => void applyChange({ model: item.id })}
+                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors hover:bg-accent disabled:opacity-50 ${
+                              active ? "bg-accent/70 font-medium text-foreground" : "text-foreground/85"
+                            }`}
+                          >
+                            <span className="truncate">{item.label}</span>
+                            {active ? <Check className="size-3 shrink-0 text-primary" /> : null}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {efforts.length > 0 ? (
+                    <div className="border-t border-border/70 pt-2">
+                      <div className="mb-1 px-1 text-[0.625rem] font-medium text-muted-foreground">思考强度</div>
+                      <div className="flex flex-wrap gap-1 px-0.5">
+                        {["", ...efforts].map((lv) => {
+                          const active = effort === lv
+                          return (
+                            <button
+                              key={lv || "__default"}
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void applyChange({ effort: lv || null })}
+                              className={`cursor-pointer rounded-md border px-2 py-0.5 text-[0.6875rem] transition-colors disabled:opacity-50 ${
+                                active
+                                  ? "border-primary/50 bg-primary/15 font-medium text-foreground"
+                                  : "border-border/80 bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
+                              }`}
+                            >
+                              {lv || "默认"}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {speeds.length > 0 ? (
+                    <div className="border-t border-border/70 pt-2">
+                      <div className="mb-1 px-1 text-[0.625rem] font-medium text-muted-foreground">快速模式</div>
+                      <div className="flex flex-wrap gap-1 px-0.5">
+                        {["", ...speeds].map((sp) => {
+                          const active = speed === sp
+                          return (
+                            <button
+                              key={sp || "__default"}
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void applyChange({ speed: sp || null })}
+                              className={`cursor-pointer rounded-md border px-2 py-0.5 text-[0.6875rem] transition-colors disabled:opacity-50 ${
+                                active
+                                  ? sp === "ultrafast"
+                                    ? "border-amber-500/50 bg-amber-500/15 font-medium text-amber-700 dark:text-amber-300"
+                                    : "border-primary/50 bg-primary/15 font-medium text-foreground"
+                                  : "border-border/80 bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
+                              }`}
+                            >
+                              {sp ? (QUICK_SPEED_LABEL[sp] ?? sp) : "默认"}
+                            </button>
+                          )
+                        })}
+                      </div>
+                      <p className="mt-1 px-1 text-[0.625rem] leading-4 text-muted-foreground">
+                        {agent.agentName === "claude"
+                          ? "需 API / 积分余额（按额外用量计费）"
+                          : speed === "ultrafast"
+                            ? "消耗更多额度；仅 $200/$500 订阅可用，无权限将自动降级"
+                            : "可能消耗更多额度；Ultrafast 仅 $200/$500 订阅可用"}
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {onOpenFull ? (
+                    <div className="border-t border-border/70 pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false)
+                          onOpenFull(agent)
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-left text-[0.6875rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        <SlidersHorizontal className="size-3 shrink-0" />
+                        <span>更多设置（自定义模型 / 上下文）…</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  )
+}
+
 function LiveRun({
   agent,
   onOpenRun,
   onStop,
+  onModel,
   onMention,
   desk = false,
 }: {
   agent: PublicAgent
   onOpenRun: (runId: string) => void
   onStop?: (agent: PublicAgent) => void
+  onModel?: (agent: PublicAgent) => void
   onMention: (name: string) => void
   desk?: boolean
 }) {
   const look = seatLook(agent)
   const now = useNow(true)
   const { measure, width } = useNaturalWidth()
+  const activity = liveActivity(agent)
+  const bubbleTitle = agent.doing && agent.doing !== activity ? `总计划：${agent.doing}（点击查看过程）` : "查看过程"
   // Twice: once to show (it truncates when there's no room), once unseen at
   // its natural width to measure.
   const inside = (shown: boolean) => (
@@ -1731,10 +2092,10 @@ function LiveRun({
         <i />
       </span>
       <span
-        key={shown ? agent.doing : undefined}
+        key={shown ? activity : undefined}
         className={`min-w-0 truncate text-sm text-muted-foreground ${shown ? "animate-in duration-300 fade-in" : ""}`}
       >
-        {agent.doing || "在想…"}
+        {activity}
       </span>
       <span className="shrink-0 text-sm">
         <Quiet agent={agent} now={now} />
@@ -1752,11 +2113,11 @@ function LiveRun({
         </MentionAvatar>
       </div>
       <div className="min-w-0 max-w-[min(85%,40rem)] flex-1">
-        <p className="mb-1 flex flex-wrap items-baseline gap-x-2 text-xs">
+        <div className="mb-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs">
           <span className="font-semibold">{agent.name}</span>
-          <span className="text-sky-700 dark:text-sky-300">正在做</span>
+          <LiveModelTag agent={agent} color={look.color} onOpenFull={onModel} />
           {desk ? null : <FullAccessToggle agent={agent} />}
-        </p>
+        </div>
         {/* The bubble opens the process; the square at its end stops the run
             (it used to be an icon that opened the process too). */}
         <div
@@ -1768,7 +2129,7 @@ function LiveRun({
           <button
             type="button"
             className="flex min-w-0 flex-1 items-center gap-2.5 self-stretch rounded-l-2xl rounded-tl-md py-2.5 pr-2.5 pl-3.5 text-left"
-            title="查看过程"
+            title={bubbleTitle}
             onClick={() => agent.runId && onOpenRun(agent.runId)}
           >
             {inside(true)}

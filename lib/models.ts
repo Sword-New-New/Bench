@@ -72,6 +72,25 @@ export function checkEffort(kind: string, input: unknown): string | null {
   return input
 }
 
+// Fast mode tiers: Claude Code (`fastMode` in --settings) and Codex (`service_tier`).
+// Rides in BENCH_SPEED (summon.ts / terminal.ts).
+const SPEEDS: Record<string, string[]> = {
+  claude: ["fast", "off"],
+  codex: ["fast", "ultrafast", "off"],
+}
+
+export function speedLevels(kind: string) {
+  return SPEEDS[kind] ?? []
+}
+
+export function checkSpeed(kind: string, input: unknown): string | null {
+  if (input === null || input === undefined || input === "") return null
+  if (typeof input !== "string" || !speedLevels(kind).includes(input)) {
+    throw new ApiError(400, speedLevels(kind).length ? `快速模式只能是 ${speedLevels(kind).join("、")}` : "这一家不支持快速模式")
+  }
+  return input
+}
+
 export function withEffort(kind: string, command: string, effort?: string | null) {
   if (!effort || kind !== "codebuddy") return command
   const at = command.search(/\s-p\s/)

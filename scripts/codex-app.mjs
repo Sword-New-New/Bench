@@ -31,6 +31,10 @@ const key = process.env.BENCH_RUN_KEY
 const model = process.env.BENCH_MODEL || undefined
 // And how hard it thinks (minimal … xhigh), if picked.
 const effort = process.env.BENCH_EFFORT || undefined
+// Fast mode tier (fast -> priority, ultrafast -> ultrafast, off -> default).
+const speedMap = { fast: "priority", ultrafast: "ultrafast", off: "default" }
+const requestedTier = speedMap[process.env.BENCH_SPEED ?? ""] || undefined
+let activeTier = requestedTier
 // Where its context compacts by itself, and its explicit context window, if set (lib/context.ts).
 const contextWindow = /^\d+$/.test(process.env.BENCH_CONTEXT_WINDOW ?? "") ? process.env.BENCH_CONTEXT_WINDOW : undefined
 const compactAt = /^\d+$/.test(process.env.BENCH_COMPACT_WINDOW ?? "") ? process.env.BENCH_COMPACT_WINDOW : undefined
@@ -55,6 +59,81 @@ if (!bin) {
   process.exit(127)
 }
 
+function spawnCodex(args, stdio) {
+  return process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)
+    ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", bin, ...args], { stdio, windowsHide: true })
+    : /\.(m?js|cjs)$/i.test(bin)
+      ? spawn(process.execPath, [bin, ...args], { stdio, windowsHide: true })
+      : spawn(bin, args, { stdio, windowsHide: true })
+}
+
+// Threads created via `codex app-server`'s `thread/start` are tagged
+// `source: "vscode"`, which makes them show up in the Codex desktop sidebar.
+// Seeding a lazy `pending-*` seat once via `codex exec` tags the thread
+// `source: "exec"` (hidden from the desktop sidebar), and subsequent
+// `codex app-server` `thread/resume` + `turn/start` turns preserve `exec`
+// while keeping mid-turn steering (`turn/steer`), approvals, and streaming.
+async function seedExecThread() {
+  if (/\.(m?js|cjs)$/i.test(bin)) return null
+  const seedArgs = [
+    "exec",
+    "--skip-git-repo-check",
+    "--json",
+    ...(model ? ["-m", model] : []),
+    "-c",
+    'model_reasoning_effort="low"',
+    "-c",
+    'sandbox_mode="read-only"',
+    "-c",
+    'approval_policy="never"',
+    "-C",
+    process.env.BENCH_NEW_DIR || process.cwd(),
+    "只回一个字：好",
+  ]
+  return new Promise((resolve) => {
+    const child = spawnCodex(seedArgs, ["ignore", "pipe", "pipe"])
+    let found = null
+    let settled = false
+    const done = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      for (const sig of ["SIGTERM", "SIGINT"]) process.off(sig, onSig)
+      resolve(value)
+    }
+    const onSig = () => {
+      try {
+        child.kill("SIGTERM")
+      } catch {}
+      process.exit(143)
+    }
+    for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, onSig)
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM")
+      } catch {}
+      done(null)
+    }, 60_000)
+    const rl = createInterface({ input: child.stdout })
+    rl.on("line", (line) => {
+      if (!line.trim() || found) return
+      try {
+        const ev = JSON.parse(line)
+        if (ev?.type === "thread.started" && typeof ev.thread_id === "string" && ev.thread_id) {
+          found = ev.thread_id
+        }
+      } catch {}
+    })
+    child.on("error", () => done(null))
+    child.on("exit", (code) => done(code === 0 && found ? found : null))
+  })
+}
+
+if (thread.startsWith("pending-") && !compacting && !clearing) {
+  const seeded = await seedExecThread()
+  if (seeded) thread = seeded
+}
+
 // Same as codex-wake.sh: always supply bench MCP's command/args alongside its
 // env overrides so waking Codex works even before register-mcp.sh has been run
 // (passing only mcp_servers.bench.env.* without command makes codex exit with
@@ -77,12 +156,7 @@ const serverArgs = [
   ...(contextWindow ? ["-c", `model_context_window=${contextWindow}`] : []),
   ...(compactAt ? ["-c", `model_auto_compact_token_limit=${compactAt}`] : []),
 ]
-const server =
-  process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)
-    ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", bin, ...serverArgs], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
-    : /\.(m?js|cjs)$/i.test(bin)
-      ? spawn(process.execPath, [bin, ...serverArgs], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
-      : spawn(bin, serverArgs, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
+const server = spawnCodex(serverArgs, ["pipe", "pipe", "pipe"])
 
 let stderrTail = ""
 server.stderr?.on("data", (chunk) => {
@@ -125,6 +199,18 @@ function errorText(err, fallback = "这一轮失败了") {
 let turnId = ""
 let finished = false
 let failed = false
+let hasTurnItems = false
+let turnStarter = null
+
+function looksLikeTierError(msg) {
+  return /ultrafast|service[_ ]?tier|fast[_ ]?mode|speed[_ ]?tier|not available.*tier|plan|subscription|entitlement|pro\s*(200|500)|unsupported.*tier|invalid.*tier/i.test(msg)
+}
+
+function nextFallbackTier(tier) {
+  if (tier === "ultrafast") return "priority"
+  if (tier === "priority") return "default"
+  return null
+}
 
 function finish(code) {
   if (finished) return
@@ -187,6 +273,7 @@ function onMessage(message) {
   switch (message.method) {
     case "item/started":
     case "item/completed": {
+      hasTurnItems = true
       // The files a change touches, for when it asks to write them.
       if (params.item?.type === "fileChange") filesOf.set(params.item.id, (params.item.changes ?? []).map((change) => change.path).filter(Boolean))
       const item = execItem(params.item)
@@ -213,8 +300,24 @@ function onMessage(message) {
         return
       }
       if (turn.status === "failed" || turn.error) {
-        failed = true
         const msg = errorText(turn.error, "这一轮失败了")
+        const fallback = !hasTurnItems && turnStarter && activeTier && looksLikeTierError(msg) ? nextFallbackTier(activeTier) : null
+        if (fallback) {
+          const prevLabel = activeTier === "ultrafast" ? "Ultrafast" : "Fast"
+          const nextLabel = fallback === "priority" ? "Fast" : "标准速度"
+          activeTier = fallback
+          turnId = ""
+          out({ type: "error", message: `${prevLabel} 不可用（${msg}），已自动降级为 ${nextLabel} 重试`, retry: true })
+          void turnStarter(fallback).catch((err) => {
+            failed = true
+            const errMsg = err instanceof Error ? err.message : String(err)
+            out({ type: "turn.failed", error: { message: errMsg } })
+            console.error(errMsg)
+            finish(1)
+          })
+          return
+        }
+        failed = true
         out({ type: "turn.failed", error: { message: msg } })
         console.error(msg)
       } else {
@@ -457,17 +560,33 @@ try {
       finish(0)
     }, GOAL_NEXT_MS * 2)
   } else {
-    const started = await request("turn/start", {
-      threadId: thread,
-      approvalPolicy: policy,
-      approvalsReviewer: "user",
-      sandboxPolicy,
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
-      input: [{ type: "text", text: text ?? "", text_elements: [] }],
-    })
-    turnId = started?.turn?.id ?? ""
-    out({ type: "turn.started" })
+    turnStarter = async (tier) => {
+      hasTurnItems = false
+      const started = await request("turn/start", {
+        threadId: thread,
+        approvalPolicy: policy,
+        approvalsReviewer: "user",
+        sandboxPolicy,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(tier ? { serviceTier: tier } : {}),
+        input: [{ type: "text", text: text ?? "", text_elements: [] }],
+      })
+      turnId = started?.turn?.id ?? ""
+      out({ type: "turn.started" })
+    }
+    try {
+      await turnStarter(activeTier)
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const fallback = activeTier && looksLikeTierError(errMsg) ? nextFallbackTier(activeTier) : null
+      if (!fallback) throw err
+      const prevLabel = activeTier === "ultrafast" ? "Ultrafast" : "Fast"
+      const nextLabel = fallback === "priority" ? "Fast" : "标准速度"
+      activeTier = fallback
+      out({ type: "error", message: `${prevLabel} 不可用（${errMsg}），已自动降级为 ${nextLabel} 重试`, retry: true })
+      await turnStarter(fallback)
+    }
   }
 } catch (error) {
   const msg = error instanceof Error ? error.message : String(error)

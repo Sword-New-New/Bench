@@ -49,17 +49,49 @@ export function useTaskTitle(id: string | undefined) {
   )
 }
 
+// Active project's folder, synced from RoomApp so inline file paths can show
+// concise relative labels and copy both absolute and relative paths.
+let currentProjectDir: string | undefined
+const projectDirListeners = new Set<() => void>()
+
+export function rememberProjectDir(dir: string | undefined) {
+  const next = dir?.trim() || undefined
+  if (currentProjectDir === next) return
+  currentProjectDir = next
+  for (const listener of [...projectDirListeners]) listener()
+}
+
+export function useProjectDir() {
+  return useSyncExternalStore(
+    (listener) => {
+      projectDirListeners.add(listener)
+      return () => {
+        projectDirListeners.delete(listener)
+      }
+    },
+    () => currentProjectDir,
+    () => undefined,
+  )
+}
+
 export function goto(kind: Goto["kind"], id: string) {
   window.dispatchEvent(new CustomEvent<Goto>(GOTO_EVENT, { detail: { kind, id } }))
 }
 
 // A path in a message: shown in the file manager by default; `editor` opens
 // it in the editor at its line instead (Ctrl/⌘-click, components/room/markdown.tsx).
-export async function openFile(path: string, line: number | undefined, from: string | undefined, editor = false) {
+export async function openFile(path: string, line: number | undefined, from: string | undefined, editor = false, hints?: string[]) {
   try {
     const opened = await api<{ file: string; line: number | null; editor: string }>("/api/v1/open", {
       method: "POST",
-      body: JSON.stringify({ as: "human", path, line, from, in: editor ? "editor" : "folder" }),
+      body: JSON.stringify({
+        as: "human",
+        path,
+        line,
+        from,
+        in: editor ? "editor" : "folder",
+        ...(hints && hints.length > 0 ? { hints } : {}),
+      }),
     })
     const name = opened.file.split("/").pop() || opened.file
     const shortName = name.length > 10 ? `${name.slice(0, 9)}…` : name

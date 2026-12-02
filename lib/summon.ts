@@ -18,7 +18,7 @@ import { hasFull } from "@/lib/permits"
 import { killTree, wakeCommand } from "@/lib/platform"
 import { accepting, deliver, openTerminal } from "@/lib/terminal"
 import { onTerminalClosed, terminalOpen } from "@/lib/terminal-state"
-import { activeRun, endRun, getRun, markResumed, pendingResumes, putStep, setLimited, startRun, takeUnannounced } from "@/lib/runs"
+import { activeRun, endRun, getRun, markResumed, pendingResumes, putStep, setLimited, setRunLive, startRun, takeUnannounced } from "@/lib/runs"
 import {
   adoptPendingSession,
   agentState,
@@ -52,6 +52,7 @@ import {
   onMessage,
   postSystem,
   pulseAgent,
+  pulseRunLive,
   roomChanged,
   saveSummary,
   sayAs,
@@ -1014,6 +1015,8 @@ function launch(
         ...(pickedModel ? { BENCH_MODEL: pickedModel } : {}),
         // And how hard it thinks, for the scripts that pass it on.
         ...(agent.effortPick ? { BENCH_EFFORT: agent.effortPick } : {}),
+        // Fast mode tier (Claude: fast|off; Codex: fast|ultrafast|off).
+        ...(agent.speedPick ? { BENCH_SPEED: agent.speedPick } : {}),
         // Where its context compacts by itself, if the user set one (lib/context.ts).
         ...compactEnv(agent),
       },
@@ -1115,7 +1118,7 @@ const INTERRUPTED_DOING = "被服务器重启打断了"
 // doing before, unless it changed that itself meanwhile. Room-written restart
 // notices (INTERRUPTED_DOING) are cleared as soon as the next wake begins so
 // settle() never restores them.
-function busy(agentId: string, doing: string) {
+function busy(agentId: string, doing: string, runId?: string) {
   const prev = agentState(agentId)?.doing ?? ""
   const before = prev === INTERRUPTED_DOING ? "" : prev
   let shown = doing
@@ -1123,14 +1126,25 @@ function busy(agentId: string, doing: string) {
     pulseAgent(agentId, "working", doing)
   } catch {}
   return {
-    // The current step, while the seat still shows what we put there.
+    // The current step: always updates the run's live step line so the live
+    // bubble keeps moving even after the seat calls bench_status with its plan,
+    // while leaving seat.doing untouched once the seat wrote its own text.
     live(line: string) {
       const still = agentState(agentId)
-      if (!still || (still.doing !== shown && !askSettled(still.doing))) return
-      shown = line
-      try {
-        pulseAgent(agentId, "working", line)
-      } catch {}
+      if (!still) return
+      if (still.doing === shown || askSettled(still.doing)) {
+        shown = line
+        if (runId) setRunLive(runId, line)
+        try {
+          pulseAgent(agentId, "working", line)
+        } catch {}
+        return
+      }
+      if (runId) {
+        try {
+          pulseRunLive(agentId, runId, line)
+        } catch {}
+      }
     },
     settle() {
       // Whatever it said it was doing in this wake ended with it (lib/status.ts).
@@ -1271,7 +1285,7 @@ function run(agentId: string) {
   queue.midHop = undefined
   queue.calls = answering
   note(answering, agentId, "started", { runId: log.id })
-  const seat = busy(agentId, "被点到了，正在回复")
+  const seat = busy(agentId, "被点到了，正在回复", log.id)
   launch(agent, command, log, seat.live, ({ out, failure, stopped, lost }) => {
     queue.running = false
     queue.key = undefined
@@ -1456,7 +1470,7 @@ function writeSummary(agent: NonNullable<ReturnType<typeof agentState>>, adapter
   const asked = Date.now()
   startSummaryJob(agent.id, prompt.upToSeq, prompt.flowsAt)
   const log = startRun(agent.id, agent.name, "summary", { project: currentProject() })
-  const seat = busy(agent.id, "在写房间摘要")
+  const seat = busy(agent.id, "在写房间摘要", log.id)
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
     endRun(log, failure || stopped ? "failed" : "done", stopped ? "被停下了" : failure ? `没成功：${failure}` : undefined)
@@ -1922,7 +1936,7 @@ function checkTask(agent: NonNullable<ReturnType<typeof agentState>>, item: { ta
   queue.project = currentProject()
   queue.log = log
   setTaskCheck(item.taskId, item.at, { state: "running", runId: log.id })
-  const seat = busy(agent.id, `在复验「${task.title}」`)
+  const seat = busy(agent.id, `在复验「${task.title}」`, log.id)
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
     queue.key = undefined
@@ -2067,7 +2081,7 @@ function writeGists(agent: NonNullable<ReturnType<typeof agentState>>, ids: stri
   const queue = lane(agent.id)
   queue.running = true
   const log = startRun(agent.id, agent.name, "gist", { project: currentProject(), ask: `补 ${taken.length} 条回复的摘要句` })
-  const seat = busy(agent.id, `在补 ${taken.length} 条回复的摘要句`)
+  const seat = busy(agent.id, `在补 ${taken.length} 条回复的摘要句`, log.id)
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
     let wrote = 0
@@ -2118,7 +2132,7 @@ function compactSession(agent: NonNullable<ReturnType<typeof agentState>>) {
   queue.running = true
   const before = seatContext(agent.agentName, agent.session, agent)
   const log = startRun(agent.id, agent.name, "compact", { project: currentProject() })
-  const seat = busy(agent.id, "在压缩上下文")
+  const seat = busy(agent.id, "在压缩上下文", log.id)
   launch(agent, command, log, seat.live, ({ out, failure: said, stopped }) => {
     queue.running = false
     const after = stopped ? null : seatContext(agent.agentName, agent.session, agent)
@@ -2191,7 +2205,7 @@ function setGoal(agent: NonNullable<ReturnType<typeof agentState>>, adapter: Ada
   queue.project = currentProject()
   queue.log = log
   queue.midHop = undefined
-  const seat = busy(agent.id, clearing ? "在清掉目标" : "在按目标干活")
+  const seat = busy(agent.id, clearing ? "在清掉目标" : "在按目标干活", log.id)
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
     queue.key = undefined
@@ -2269,7 +2283,7 @@ function answerWhisper(agent: NonNullable<ReturnType<typeof agentState>>, text: 
   queue.key = randomBytes(12).toString("hex")
   queue.project = currentProject()
   queue.log = log
-  const seat = busy(agent.id, "在回你单独说的话")
+  const seat = busy(agent.id, "在回你单独说的话", log.id)
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
     queue.key = undefined
@@ -2315,7 +2329,7 @@ function runWorkflowJob(agent: NonNullable<ReturnType<typeof agentState>>, job: 
   const startedLink = { agentName: agent.agentName, session: agent.session }
   const log = startRun(agent.id, agent.name, "workflow", { project: job.projectId, ask: job.title })
   queue.log = log
-  const seat = busy(agent.id, `工作流：${job.title.slice(0, 32)}`)
+  const seat = busy(agent.id, `工作流：${job.title.slice(0, 32)}`, log.id)
   try {
     job.onStart?.(log.id)
   } catch {}

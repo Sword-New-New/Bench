@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { pathToFileURL } from "node:url"
-import { existsSync, statSync } from "node:fs"
+import { existsSync, readdirSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -21,15 +21,131 @@ function baseDirs(from: string | undefined) {
   return dirs
 }
 
-export function resolveFile(given: string, from?: string) {
-  const raw = given.trim().replace(/^~(?=\/|$)/, os.homedir())
-  if (!raw || raw.includes("\0")) throw new ApiError(400, "路径是空的")
-  const candidates = path.isAbsolute(raw) ? [raw] : baseDirs(from).map((dir) => path.resolve(dir, raw))
-  const found = candidates.find((file) => existsSync(file))
-  if (!found) {
-    throw new ApiError(404, path.isAbsolute(raw) ? `这台电脑上没有 ${raw}` : `在席位和项目的文件夹里都没找到 ${raw}`)
+const SKIP_SEARCH_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "__pycache__",
+  ".venv",
+  "venv",
+  ".tox",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".cache",
+  ".idea",
+  "target",
+])
+
+const SEARCH_MAX_DEPTH = 6
+const SEARCH_MAX_ENTRIES = 4000
+
+function expandHome(value: string) {
+  return value.trim().replace(/^~(?=\/|$)/, os.homedir())
+}
+
+function resolveHintDirs(bases: string[], hints?: string[]): string[] {
+  if (!hints?.length) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  const addDir = (candidate: string) => {
+    try {
+      if (!existsSync(candidate)) return
+      const st = statSync(candidate)
+      const dir = st.isDirectory() ? candidate : path.dirname(candidate)
+      if (!seen.has(dir)) {
+        seen.add(dir)
+        out.push(dir)
+      }
+    } catch {}
   }
-  return found
+  for (const hint of hints.slice(0, 20)) {
+    const clean = expandHome(hint)
+    if (!clean || clean.includes("\0")) continue
+    if (path.isAbsolute(clean)) {
+      addDir(clean)
+    } else {
+      for (const base of bases) addDir(path.resolve(base, clean))
+    }
+  }
+  return out
+}
+
+function searchInBases(bases: string[], raw: string): string | null {
+  const needle = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")
+  if (!needle || needle.startsWith("..")) return null
+  const wantBasenameOnly = !needle.includes("/")
+  const suffix = `/${needle}`
+  const matches: string[] = []
+
+  for (const base of bases) {
+    if (!existsSync(base)) continue
+    let visited = 0
+    const queue: { dir: string; rel: string; depth: number }[] = [{ dir: base, rel: "", depth: 0 }]
+    while (queue.length > 0 && visited < SEARCH_MAX_ENTRIES) {
+      const { dir, rel, depth } = queue.shift()!
+      let entries: import("node:fs").Dirent[]
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        visited += 1
+        if (visited > SEARCH_MAX_ENTRIES) break
+        const name = entry.name
+        const full = path.join(dir, name)
+        const entryRel = rel ? `${rel}/${name}` : name
+        if (wantBasenameOnly ? name === needle : entryRel === needle || entryRel.endsWith(suffix)) {
+          matches.push(full)
+        }
+        if (entry.isDirectory() && depth < SEARCH_MAX_DEPTH && !SKIP_SEARCH_DIRS.has(name)) {
+          queue.push({ dir: full, rel: entryRel, depth: depth + 1 })
+        }
+      }
+    }
+    if (matches.length > 0) break
+  }
+
+  if (matches.length === 0) return null
+  if (matches.length === 1) return matches[0]
+  // When multiple files share the same bare name (e.g. dist/release-0.1.0 vs 0.1.1),
+  // prefer the most recently modified file.
+  let best = matches[0]
+  let bestMtime = -1
+  for (const file of matches) {
+    try {
+      const mtime = statSync(file).mtimeMs
+      if (mtime > bestMtime) {
+        bestMtime = mtime
+        best = file
+      }
+    } catch {}
+  }
+  return best
+}
+
+export function resolveFile(given: string, from?: string, hints?: string[]) {
+  const raw = expandHome(given)
+  if (!raw || raw.includes("\0")) throw new ApiError(400, "路径是空的")
+  if (path.isAbsolute(raw)) {
+    if (existsSync(raw)) return raw
+    throw new ApiError(404, `这台电脑上没有 ${raw}`)
+  }
+  const bases = baseDirs(from)
+  const direct = bases.map((dir) => path.resolve(dir, raw)).find((file) => existsSync(file))
+  if (direct) return direct
+
+  // Try directories mentioned in the same message first (e.g. `dist/release-0.1.1/` + `release-notes.md`).
+  for (const dir of resolveHintDirs(bases, hints)) {
+    const candidate = path.resolve(dir, raw)
+    if (existsSync(candidate)) return candidate
+  }
+
+  // Fall back to a bounded search inside the seat/project folders.
+  const searched = searchInBases(bases, raw)
+  if (searched) return searched
+
+  throw new ApiError(404, `在席位和项目的文件夹里都没找到 ${raw}`)
 }
 
 // The room runs from a terminal or a start script; the editor still needs the
@@ -58,8 +174,8 @@ function editor(): { command: string; jumps: boolean; name: string } {
   return { command: "xdg-open", jumps: false, name: "默认程序" }
 }
 
-export async function openFile(given: string, line: number | undefined, from?: string) {
-  const file = resolveFile(given, from)
+export async function openFile(given: string, line: number | undefined, from?: string, hints?: string[]) {
+  const file = resolveFile(given, from, hints)
   const isDir = statSync(file).isDirectory()
   const tool = editor()
   const where = tool.jumps && line && !isDir ? `${file}:${line}` : file
@@ -99,8 +215,8 @@ function run(command: string, args: string[]) {
 // whatever file manager owns org.freedesktop.FileManager1 (deepin's, Nautilus,
 // Dolphin, Nemo…) to show it, and falls back to opening the folder with the
 // desktop's default; macOS and Windows have their own "reveal".
-export async function revealFile(given: string, from?: string) {
-  const file = resolveFile(given, from)
+export async function revealFile(given: string, from?: string, hints?: string[]) {
+  const file = resolveFile(given, from, hints)
   const isDir = statSync(file).isDirectory()
   if (process.platform === "darwin") {
     await launch("open", isDir ? [file] : ["-R", file], "访达")

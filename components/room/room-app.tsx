@@ -31,7 +31,7 @@ import { Trajectory } from "@/components/room/trajectory"
 import { WhisperDialog } from "@/components/room/whisper-dialog"
 import { CommitDialog } from "@/components/room/commit-dialog"
 import { PUSH_OPEN, PushDialog } from "@/components/room/push-dialog"
-import { GOTO_EVENT, OPEN_PROJECT_EVENT, goto, openFile, rememberTasks, type Goto, type OpenProject } from "@/components/room/refs"
+import { GOTO_EVENT, OPEN_PROJECT_EVENT, goto, openFile, rememberProjectDir, rememberTasks, type Goto, type OpenProject } from "@/components/room/refs"
 import { JustSaid } from "@/components/room/progress"
 import { digestOf, type Digest } from "@/lib/digest"
 import { FlowView } from "@/components/room/flow"
@@ -785,6 +785,10 @@ export function RoomApp() {
   useEffect(() => {
     rememberTasks(allTasks)
   }, [allTasks])
+  const activeProjectDir = room?.project.dir ?? projects?.find((item) => item.id === projectId)?.dir
+  useEffect(() => {
+    rememberProjectDir(activeProjectDir)
+  }, [activeProjectDir])
   // A task id clicked in a message (components/room/refs.ts).
   const openTaskRef = useRef(openTask)
   const tasksRef = useRef(allTasks)
@@ -1385,6 +1389,7 @@ export function RoomApp() {
               key={room.project.id}
               view={simple ? "chat" : view}
               onView={simple || desk ? undefined : showView}
+              onModel={(agent) => setModelId(agent.id)}
               progress={simple || room.project.front ? undefined : { digest: digest ?? EMPTY_DIGEST, permits: room.permits ?? [] }}
               flow={
                 !simple && view === "flow" ? (

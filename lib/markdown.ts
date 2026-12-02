@@ -301,10 +301,37 @@ export function splitRefs(text: string): { text: string; ref?: Ref }[] {
   return out
 }
 
+// Known file extensions for bare filenames inside `code` spans (e.g. `cli.py`,
+// `README.md`), excluding code expressions like `calls.stop` or `dashboard.get`.
+const KNOWN_EXT =
+  "(?:tsx?|jsx?|mjs|cjs|py|mdx?|json|toml|ya?ml|sh|bash|zsh|bat|ps1|s?css|less|html?|xml|svg|png|jpe?g|webp|gif|mp4|webm|mov|mp3|wav|ogg|sql|sqlite|db|txt|log|rs|go|java|kt|cc?|cpp|hpp|h|cs|rb|php|swift|dart|lua|gd|tscn|tres|cfg|ini|env|lock|pdf|vue|svelte)"
+const CODE_ABS_PATH = new RegExp(
+  `^((?:~|/(?:home|tmp|media|mnt|opt|usr|etc|var|srv|root|Users|Volumes)|[A-Za-z]:)(?:/[^/\\n\\r\\t"'|;&<>?*]+)+/?)${LINE}$`,
+  "u",
+)
+const CODE_REL_PATH = new RegExp(
+  `^((?:\\.{1,2}/)?(?:[^/\\s"'()\\[\\]{}|;&<>?*]+/)+[^/\\s"'()\\[\\]{}|;&<>?*]+\\.${KNOWN_EXT})${LINE}$`,
+  "iu",
+)
+const CODE_BARE_FILE = new RegExp(
+  `^((?:[\\p{L}\\p{N}_@-][\\p{L}\\p{N}_.@-]*\\.${KNOWN_EXT}|Dockerfile|Makefile|LICENSE))${LINE}$`,
+  "iu",
+)
+
 // The whole string is one ref (for `code` spans), or null.
 export function refOf(text: string): Ref | null {
-  const parts = splitRefs(text.trim())
-  return parts.length === 1 && parts[0].ref ? parts[0].ref : null
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  const parts = splitRefs(trimmed)
+  if (parts.length === 1 && parts[0].ref) return parts[0].ref
+  for (const re of [CODE_ABS_PATH, CODE_REL_PATH, CODE_BARE_FILE]) {
+    const match = re.exec(trimmed)
+    if (!match) continue
+    const rawPath = match[1].length > 1 ? match[1].replace(/\/+$/, "") : match[1]
+    const line = Number(match[2] ?? match[3])
+    return { kind: "file", path: rawPath, ...(line > 0 ? { line } : {}) }
+  }
+  return null
 }
 
 // A link's target when it points at a file: file:///path#L12 (Antigravity
@@ -322,4 +349,99 @@ export function fileTarget(href: string): Ref | null {
   const line = Number(/^L(\d+)/.exec(hash)?.[1] ?? /:(\d+)(?::\d+)?$/.exec(file)?.[1])
   const path = file.replace(/:(\d+)(?::\d+)?$/, "")
   return { kind: "file", path, ...(line > 0 ? { line } : {}) }
+}
+
+// ---- compact display label & absolute/relative path helpers ----
+
+const GENERIC_DIR_NAMES = new Set(["src", "lib", "app", "dist", "build", "bin", "docs", "scripts", "components", "tests", "test", "public", "assets", "config"])
+const EXT_LESS_FILES = new Set(["dockerfile", "makefile", "license", "readme", "procfile", "gemfile", "rakefile", "cmakelists.txt"])
+
+function normSlash(value: string) {
+  const s = value.replace(/\\/g, "/").replace(/\/+/g, "/")
+  return s.length > 1 ? s.replace(/\/+$/, "") : s
+}
+
+function isAbsPath(value: string) {
+  return value.startsWith("/") || value.startsWith("~/") || value === "~" || /^[A-Za-z]:\//.test(value)
+}
+
+function joinPosix(base: string, rel: string) {
+  const cleanBase = normSlash(base)
+  const parts = cleanBase.split("/")
+  for (const seg of normSlash(rel).split("/")) {
+    if (!seg || seg === ".") continue
+    if (seg === "..") {
+      if (parts.length > 1 && parts[parts.length - 1] !== "") parts.pop()
+    } else {
+      parts.push(seg)
+    }
+  }
+  return parts.join("/") || "/"
+}
+
+function relativePosix(fromDir: string, toPath: string) {
+  const from = normSlash(fromDir)
+  const to = normSlash(toPath)
+  // Cannot compute cross-root relative paths (e.g. ~/... vs /home/..., or C:/ vs /home/).
+  const fromRoot = from.startsWith("/") ? "/" : from.startsWith("~/") ? "~/" : /^[A-Za-z]:\//.exec(from)?.[0] ?? ""
+  const toRoot = to.startsWith("/") ? "/" : to.startsWith("~/") ? "~/" : /^[A-Za-z]:\//.exec(to)?.[0] ?? ""
+  if (!fromRoot || fromRoot !== toRoot) return null
+  const fromParts = from.slice(fromRoot.length).split("/").filter(Boolean)
+  const toParts = to.slice(toRoot.length).split("/").filter(Boolean)
+  let common = 0
+  while (common < fromParts.length && common < toParts.length && fromParts[common] === toParts[common]) common++
+  const up = fromParts.slice(common).map(() => "..")
+  const down = toParts.slice(common)
+  const rel = [...up, ...down].join("/")
+  return rel || "."
+}
+
+export type ResolvedFilePath = {
+  label: string
+  absolute: string | null
+  relative: string | null
+  ext: string
+  isDir: boolean
+}
+
+export function resolveFilePaths(rawPath: string, line: number | undefined, projectDir: string | undefined): ResolvedFilePath {
+  const clean = normSlash(rawPath.trim())
+  const base = projectDir ? normSlash(projectDir.trim()) : ""
+  const abs = isAbsPath(clean)
+  const absolute = abs ? clean : base ? joinPosix(base, clean) : null
+  const relative = !abs
+    ? clean.replace(/^\.\//, "") || "."
+    : base
+      ? relativePosix(base, clean)
+      : null
+
+  const segs = clean.split("/").filter(Boolean)
+  const last = segs[segs.length - 1] ?? clean
+  const dot = last.lastIndexOf(".")
+  const ext = dot > 0 && dot < last.length - 1 ? last.slice(dot + 1).toLowerCase() : ""
+  const isDir = !ext && !EXT_LESS_FILES.has(last.toLowerCase())
+
+  let shortLabel = clean
+  if (relative && relative !== "." && !relative.startsWith("..")) {
+    const relSegs = relative.split("/").filter(Boolean)
+    shortLabel = relSegs.length > 2 ? relSegs.slice(-2).join("/") : relative
+  } else if (relative === ".") {
+    shortLabel = last
+  } else if (abs) {
+    if (isDir) {
+      shortLabel = segs.length >= 2 && GENERIC_DIR_NAMES.has(last.toLowerCase()) ? segs.slice(-2).join("/") : last
+    } else {
+      shortLabel = segs.length >= 2 ? segs.slice(-2).join("/") : last
+    }
+  } else {
+    shortLabel = segs.length > 2 ? segs.slice(-2).join("/") : clean.replace(/^\.\//, "")
+  }
+
+  return {
+    label: line ? `${shortLabel}:${line}` : shortLabel,
+    absolute,
+    relative,
+    ext,
+    isDir,
+  }
 }

@@ -45,12 +45,13 @@ import { mediaKind } from "@/lib/media"
 import { ApiError, asRecord, asString } from "@/lib/http"
 import { hasFull, permitsFor } from "@/lib/permits"
 import { enqueuePushEvent } from "@/lib/push"
-import { activeRun } from "@/lib/runs"
+import { activeRun, getRunLive, setRunLive } from "@/lib/runs"
+import { liveLine } from "@/lib/events"
 import { seatState } from "@/lib/status"
 import { owedTasks, owesOf, settledCallSeq } from "@/lib/owes"
 import { terminalOpen } from "@/lib/terminal-state"
 import { awaitingReview, checkStaleMs, isRecentIssuePass, isReviewStep, reviewAsked, reviewIssueOf } from "@/lib/review"
-import { firstLine, plainFault, plainRefusal } from "@/lib/plain"
+import { firstLine, liveToolLine, plainFault, plainRefusal } from "@/lib/plain"
 import { staleAskDays } from "@/lib/waiting-shared"
 import { gistOf, mentionedAgentIds, mentionPattern, withAttachments } from "@/lib/text"
 import type {
@@ -1009,10 +1010,23 @@ function publicBindings(list: SeatBinding[] | undefined): PublicSeatBinding[] | 
   })
 }
 
+function latestStepLine(run: NonNullable<ReturnType<typeof activeRun>>): string | undefined {
+  for (let i = run.steps.length - 1; i >= 0; i -= 1) {
+    const step = run.steps[i]
+    const line = liveLine(step)
+    if (line) return clip(line, 120)
+    if (step.kind === "tool" && step.title) {
+      return clip(liveToolLine(step) ?? `正在${step.title}`, 120)
+    }
+  }
+  return undefined
+}
+
 function present(agent: Agent, now = Date.now()): PublicAgent {
   // A seat the room has woken is working until that run ends, even through a
   // quiet stretch (a client queueing, a long command) longer than STALE_MS.
   const run = activeRun(agent.id)
+  const liveStep = run ? (getRunLive(run.id) ?? latestStepLine(run)) : undefined
   const laneView = readLaneSnapshot(agent.id)
   const hasProfile = Boolean(agent.profile && (agent.profile.persona.trim() || agent.profile.memory.trim()))
   const waitingNow = (waitingOf().get(agent.id) ?? 0) > 0
@@ -1032,6 +1046,7 @@ function present(agent: Agent, now = Date.now()): PublicAgent {
     model: agent.model,
     modelPick: agent.modelPick,
     effortPick: agent.effortPick,
+    speedPick: agent.speedPick,
     windowPick: agent.windowPick,
     compactPct: agent.compactPct,
     role: agent.role,
@@ -1048,6 +1063,7 @@ function present(agent: Agent, now = Date.now()): PublicAgent {
     pullOnly: agent.pullOnly || undefined,
     standby: waitingNow,
     runId: run?.id,
+    liveStep,
     runStartedAt: run?.startedAt,
     stepAt: run ? (run.steps.at(-1)?.at ?? run.startedAt) : undefined,
     fullAccess: hasFull(agent.id) || undefined,
@@ -1749,6 +1765,7 @@ export function seatCredentials(id: string) {
     model: agent.model,
     modelPick: agent.modelPick,
     effortPick: agent.effortPick,
+    speedPick: agent.speedPick,
     windowPick: agent.windowPick,
     compactPct: agent.compactPct,
     previousBindings: agent.previousBindings ? [...agent.previousBindings] : [],
@@ -1763,6 +1780,7 @@ export function rebindAgent(
     model: string
     modelPick?: string | null
     effortPick?: string | null
+    speedPick?: string | null
     workdir?: string
     fromRunId?: string
   },
@@ -1778,6 +1796,7 @@ export function rebindAgent(
       model: agent.model,
       modelPick: agent.modelPick,
       effortPick: agent.effortPick,
+      speedPick: agent.speedPick,
       workdir: agent.workdir,
       switchedAt: Date.now(),
     }
@@ -1794,6 +1813,8 @@ export function rebindAgent(
   else delete agent.modelPick
   if (input.effortPick) agent.effortPick = input.effortPick
   else delete agent.effortPick
+  if (input.speedPick) agent.speedPick = input.speedPick
+  else delete agent.speedPick
   if (input.workdir) agent.workdir = input.workdir
   delete agent.pullOnly
   agent.fresh = true
@@ -1842,6 +1863,7 @@ export function restoreAgentBinding(id: string, index: number) {
       model: agent.model,
       modelPick: agent.modelPick,
       effortPick: agent.effortPick,
+      speedPick: agent.speedPick,
       workdir: agent.workdir,
       switchedAt: Date.now(),
     })
@@ -1855,6 +1877,8 @@ export function restoreAgentBinding(id: string, index: number) {
   else delete agent.modelPick
   if (target.effortPick) agent.effortPick = target.effortPick
   else delete agent.effortPick
+  if (target.speedPick) agent.speedPick = target.speedPick
+  else delete agent.speedPick
   if (target.workdir) agent.workdir = target.workdir
   // Historical sessions already exist on disk in their client, so resume rather than create.
   agent.fresh = false
@@ -1878,27 +1902,34 @@ export function setSeatModel(
   effort: string | null = null,
   window?: number | null,
   pct?: number | null,
+  speed?: string | null,
 ) {
   const agent = findAgent(id)
   if (!agent) throw new ApiError(404, "这个席位不在了")
   const sameModel = (agent.modelPick ?? null) === pick
   const sameShown = !shown || agent.model === shown
   const sameEffort = (agent.effortPick ?? null) === effort
+  const sameSpeed = speed === undefined || (agent.speedPick ?? null) === speed
   const sameWindow = window === undefined || (agent.windowPick ?? null) === window
   const samePct = pct === undefined || (agent.compactPct ?? null) === pct
-  if (sameModel && sameShown && sameEffort && sameWindow && samePct) return { agent: present(agent) }
+  if (sameModel && sameShown && sameEffort && sameSpeed && sameWindow && samePct) return { agent: present(agent) }
   if (pick) agent.modelPick = pick
   else delete agent.modelPick
   if (effort) agent.effortPick = effort
   else delete agent.effortPick
+  if (speed) agent.speedPick = speed
+  else if (speed === null) delete agent.speedPick
   if (window) agent.windowPick = window
   else if (window === null) delete agent.windowPick
   if (pct) agent.compactPct = pct
   else if (pct === null) delete agent.compactPct
   if (shown) agent.model = clip(shown, 48)
+  const speedText =
+    speed === "ultrafast" ? "Ultrafast" : speed === "fast" ? "Fast" : speed === "off" ? "标准速度" : "默认速度"
   const said = [
     sameModel && sameShown ? "" : pick ? `用 ${clip(pick, 14)}` : shown ? `默认（${clip(shown, 12)}）` : "默认模型",
     sameEffort ? "" : effort ? `强度 ${effort}` : "默认强度",
+    sameSpeed ? "" : speedText,
     sameWindow ? "" : window ? `窗口 ${window / 10_000}万` : "默认窗口",
     samePct ? "" : pct ? `${pct}%压缩` : "默认压缩",
   ].filter(Boolean)
@@ -2221,6 +2252,7 @@ export function seatCreated(input: {
   model: string
   modelPick?: string | null
   effortPick?: string | null
+  speedPick?: string | null
   windowPick?: number | null
   compactPct?: number | null
   agentName: string
@@ -2245,6 +2277,7 @@ export function seatCreated(input: {
     agent.fresh = true
     if (input.modelPick) agent.modelPick = input.modelPick
     if (input.effortPick) agent.effortPick = input.effortPick
+    if (input.speedPick) agent.speedPick = input.speedPick
     if (input.windowPick) agent.windowPick = input.windowPick
     if (input.compactPct) agent.compactPct = input.compactPct
     if (input.autoFull) agent.autoFull = true
@@ -2392,6 +2425,19 @@ export function pulseAgent(id: string, status: AgentStatus, doing: string) {
   bumpRev()
   commit()
   return { agent: present(agent) }
+}
+
+// Updates only the active wake's live step line in memory and pushes it to open
+// pages without overwriting the seat's own bench_status `doing` or touching disk.
+export function pulseRunLive(id: string, runId: string, line: string) {
+  const agent = findAgent(id)
+  if (!agent) return
+  const clipped = clip(line, 120)
+  if (!clipped || getRunLive(runId) === clipped) return
+  setRunLive(runId, clipped)
+  agent.lastSeenAt = Date.now()
+  bumpRev()
+  emit()
 }
 
 // A bridge's keep-alive: every open client sends one every 20 s. It only

@@ -35,6 +35,12 @@ if [[ "${BENCH_COMPACT_WINDOW:-}" =~ ^[0-9]+$ ]]; then
   export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$BENCH_COMPACT_WINDOW"
 fi
 
+# Fast mode (lib/models.ts): "fast" enables fastMode via --settings; "off"
+# disables it explicitly so a global fastMode:true can be overridden per seat.
+if [[ "${BENCH_SPEED:-}" == "off" ]]; then
+  export CLAUDE_CODE_DISABLE_FAST_MODE=1
+fi
+
 # Messages that call the seat while it works reach it mid-turn: after each
 # tool call this hook asks the room for them (lib/summon.ts takeQueued).
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,9 +48,19 @@ here_node="$here"
 if command -v cygpath >/dev/null 2>&1; then
   here_node="$(cygpath -m "$here")"
 fi
-hook=()
+settings_parts=()
 if [[ -n "${BENCH_RUN_KEY:-}" ]]; then
-  hook=(--settings "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"node '$here_node/bench-hook.mjs'\",\"timeout\":5}]}]}}")
+  settings_parts+=("\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"node '$here_node/bench-hook.mjs'\",\"timeout\":5}]}]}")
+fi
+if [[ "${BENCH_SPEED:-}" == "fast" ]]; then
+  settings_parts+=("\"fastMode\":true")
+elif [[ "${BENCH_SPEED:-}" == "off" ]]; then
+  settings_parts+=("\"fastMode\":false")
+fi
+hook=()
+if [[ ${#settings_parts[@]} -gt 0 ]]; then
+  joined="$(IFS=,; echo "${settings_parts[*]}")"
+  hook=(--settings "{$joined}")
 fi
 
 file="$(ls "$HOME"/.claude/projects/*/"$session".jsonl 2>/dev/null | head -1 || true)"

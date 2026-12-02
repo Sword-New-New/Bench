@@ -71,6 +71,7 @@ export function SeatProfileDialog({
   const [model, setModel] = useState("")
   const [customModel, setCustomModel] = useState(false)
   const [effort, setEffort] = useState("")
+  const [speed, setSpeed] = useState("")
   const [workdir, setWorkdir] = useState("")
   const [editDir, setEditDir] = useState(false)
   const [task, setTask] = useState("")
@@ -173,6 +174,7 @@ export function SeatProfileDialog({
           kind,
           model: model || null,
           effort: effort || null,
+          speed: speed || null,
           workdir: workdir.trim() || undefined,
           task: !target?.fromRunId && task.trim() ? task.trim() : undefined,
         }),
@@ -337,6 +339,7 @@ export function SeatProfileDialog({
                         setModel("")
                         setCustomModel(false)
                         setEffort("")
+                        setSpeed("")
                       }}
                     >
                       <Avatar name={item.label} color={item.color} kind={item} size="sm" />
@@ -359,6 +362,8 @@ export function SeatProfileDialog({
                 setCustomModel(false)
                 setModel(next)
               }}
+              speed={speed}
+              onSpeed={setSpeed}
               id="rebind-model"
               advancedMode="external"
             />

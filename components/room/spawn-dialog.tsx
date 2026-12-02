@@ -78,6 +78,7 @@ export function SpawnDialog({
   const [task, setTask] = useState("")
   const [model, setModel] = useState("")
   const [effort, setEffort] = useState("")
+  const [speed, setSpeed] = useState("")
   const [limits, setLimits] = useState<Limits>(NO_LIMITS)
   const [mode, setMode] = useState<Mode>("same")
   const [base, setBase] = useState<Workspace | null>(null)
@@ -107,6 +108,7 @@ export function SpawnDialog({
     else if (kind === "") setFromPicker(true)
     setModel("")
     setEffort("")
+    setSpeed("")
     setLimits(NO_LIMITS)
     if (sameOpening) {
       // Only the model goes: it belongs to the kind.
@@ -203,6 +205,7 @@ export function SpawnDialog({
           task: task.trim(),
           model: model || null,
           effort: effort || null,
+          speed: speed || null,
           window: limits.window ? Number(limits.window) : null,
           compactPct: limits.pct,
           workspace: { mode, path: folder },
@@ -347,6 +350,8 @@ export function SpawnDialog({
               onChange={setModel}
               effort={effort}
               onEffort={setEffort}
+              speed={speed}
+              onSpeed={setSpeed}
               limits={limits}
               onLimits={setLimits}
               id="spawn-model"

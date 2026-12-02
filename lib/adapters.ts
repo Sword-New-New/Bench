@@ -122,8 +122,16 @@ export function whereIs(name: string) {
 export function bundledCodex(): string | null {
   return findBundledCodex()
 }
+
+// A shell command can set variables before the program, e.g. CODEX_BIN="/a path" node …
+// Consume only literal NAME= prefixes and their shell words, without evaluating the values.
+const LEADING_ASSIGNMENT = /^[A-Za-z_]\w*=(?:[^\s"'\\;&|<>()`]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*(?:\s+|$)/
+
 export function installed(command: string) {
-  const first = command.trim().match(/^(?:'([^']*)'|"([^"]*)"|(\S+))/)
+  let rest = command.trim()
+  let assignment: RegExpExecArray | null
+  while ((assignment = LEADING_ASSIGNMENT.exec(rest))) rest = rest.slice(assignment[0].length)
+  const first = rest.match(/^(?:'([^']*)'|"([^"]*)"|(\S+))/)
   const bin = first?.[1] ?? first?.[2] ?? first?.[3]
   if (!bin) return false
   const expanded = bin.replace(/^~(?=[\\/])/, os.homedir())

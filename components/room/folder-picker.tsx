@@ -28,6 +28,7 @@ type ListResponse = {
 }
 
 type FallbackRequest = {
+  project?: string
   pick: PickKind
   start: string
   reason: string
@@ -90,6 +91,7 @@ function FolderPickerDialog({
       setError(null)
       if (!opts.keepSelection) setSelected([])
       api<ListResponse>("/api/v1/folder", {
+        project: request.project,
         method: "POST",
         signal: controller.signal,
         body: JSON.stringify({
@@ -127,6 +129,7 @@ function FolderPickerDialog({
     loadAbortRef.current = controller
     const id = ++reqIdRef.current
     api<ListResponse>("/api/v1/folder", {
+      project: request.project,
       method: "POST",
       signal: controller.signal,
       body: JSON.stringify({
@@ -365,7 +368,7 @@ function FolderPickerDialog({
   )
 }
 
-export function usePathPicker(active = true) {
+export function usePathPicker(active = true, project?: string) {
   const [browsing, setBrowsing] = useState(false)
   const [fallback, setFallback] = useState<FallbackRequest | null>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -412,6 +415,7 @@ export function usePathPicker(active = true) {
     try {
       if (pick === "dir") {
         const result = await api<{ dir: string | null }>("/api/v1/folder", {
+          project,
           method: "POST",
           signal: controller.signal,
           body: JSON.stringify({ as: "human", start }),
@@ -419,6 +423,7 @@ export function usePathPicker(active = true) {
         return result.dir ? [result.dir] : null
       }
       const result = await api<{ paths: string[] }>("/api/v1/folder", {
+        project,
         method: "POST",
         signal: controller.signal,
         body: JSON.stringify({ as: "human", pick, start }),
@@ -433,7 +438,7 @@ export function usePathPicker(active = true) {
         setBrowsing(false)
         return await new Promise<string[] | null>((resolve) => {
           resolverRef.current = resolve
-          setFallback({ pick, start, reason: error.message })
+          setFallback({ pick, start, project, reason: error.message })
         })
       }
       toast.error(error instanceof Error ? error.message : "打开目录选择失败")
@@ -442,7 +447,7 @@ export function usePathPicker(active = true) {
       if (abortRef.current === controller) abortRef.current = null
       setBrowsing(false)
     }
-  }, [])
+  }, [project])
 
   const dialog = (
     <FolderPickerDialog

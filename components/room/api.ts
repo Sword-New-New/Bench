@@ -6,17 +6,17 @@ export function setOpenProject(id: string | null) {
   openProject = id
 }
 
-export function inOpenProject(path: string) {
-  if (!openProject) return path
-  return `${path}${path.includes("?") ? "&" : "?"}project=${encodeURIComponent(openProject)}`
+export function inOpenProject(path: string, project = openProject) {
+  if (!project || new URLSearchParams(path.split("?")[1]).has("project")) return path
+  return `${path}${path.includes("?") ? "&" : "?"}project=${encodeURIComponent(project)}`
 }
 
-function withProject(body: BodyInit | null | undefined) {
-  if (!openProject || typeof body !== "string") return body
+function withProject(body: BodyInit | null | undefined, project: string | null) {
+  if (!project || typeof body !== "string") return body
   try {
     const parsed: unknown = JSON.parse(body)
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) && !("project" in parsed)) {
-      return JSON.stringify({ ...parsed, project: openProject })
+      return JSON.stringify({ ...parsed, project })
     }
   } catch {}
   return body
@@ -66,11 +66,12 @@ export class ApiResponseError extends Error {
   }
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+export async function api<T>(path: string, options?: RequestInit & { project?: string | null }): Promise<T> {
+  const { project = openProject, ...init } = options ?? {}
   const read = !init?.method || init.method === "GET"
-  const res = await fetch(read ? inOpenProject(path) : path, {
+  const res = await fetch(read ? inOpenProject(path, project) : path, {
     ...init,
-    body: withProject(init?.body),
+    body: withProject(init.body, project),
     cache: "no-store",
     headers: {
       ...(init?.body ? { "content-type": "application/json" } : {}),

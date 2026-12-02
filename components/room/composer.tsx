@@ -2,8 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { File, Folder, GitBranch, Paperclip, Send, X } from "lucide-react"
 import { toast } from "sonner"
 
-import { PendingFiles, pathsToPending, previewText, uploadFile, type Pending } from "@/components/room/attachments"
+import { PendingFiles, pathsToPending, previewText } from "@/components/room/attachments"
 import { Avatar, seatLook } from "@/components/room/bits"
+import type { Pending } from "@/components/room/draft"
 import { usePathPicker } from "@/components/room/folder-picker"
 import { Reveal } from "@/components/room/reveal"
 import { workflowLine } from "@/components/room/workflows-dialog"
@@ -24,6 +25,7 @@ function hasMention(text: string, name: string) {
 }
 
 export function Composer({
+  project,
   agents,
   value,
   reply,
@@ -35,6 +37,7 @@ export function Composer({
   notice,
   files,
   onFiles,
+  onUpload,
   speakers = [],
   placeholder,
   sole,
@@ -43,6 +46,7 @@ export function Composer({
   onWorkflow,
   onManageWorkflows,
 }: {
+  project: string
   agents: PublicAgent[]
   value: string
   reply: Message | null
@@ -56,6 +60,7 @@ export function Composer({
   // Attachments going out with the next message.
   files: Pending[]
   onFiles: (update: (current: Pending[]) => Pending[]) => void
+  onUpload: (file: File) => Promise<void>
   // Seat ids that spoke in the room, latest first (one each).
   speakers?: string[]
   // In place of the usual hint (the front desk's room: 「问前台…」).
@@ -70,7 +75,7 @@ export function Composer({
 }) {
   const [picked, setPicked] = useState(false)
   const [dragging, setDragging] = useState(false)
-  const picker = usePathPicker(true)
+  const picker = usePathPicker(true, project)
   const chips = useChipOrder()
   // The (up to) three chips of whoever spoke last, taken when you click into
   // the input to type, and kept while you do so the row doesn't move under you.
@@ -80,28 +85,18 @@ export function Composer({
   // Pasted or dropped: shown at once, then swapped for the saved copy.
   function addBlobs(list: FileList | File[]) {
     for (const file of Array.from(list)) {
-      const key = `uploading:${Math.random().toString(36).slice(2)}`
-      const preview = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined
-      onFiles((current) => [
-        ...current,
-        { kind: preview ? "image" : "file", name: file.name || "粘贴的图片", path: key, size: file.size, preview, uploading: true },
-      ])
-      uploadFile(file)
-        .then((saved) => onFiles((current) => current.map((item) => (item.path === key ? { ...saved, preview } : item))))
-        .catch((error: unknown) => {
-          onFiles((current) => current.filter((item) => item.path !== key))
-          toast.error(error instanceof Error ? error.message : "没传上")
-        })
+      void onUpload(file).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "没传上"))
     }
     inputRef.current?.focus()
   }
 
   function pick(kind: "files" | "dirs") {
+    const input = inputRef.current
     void picker
       .browse({ pick: kind })
       .then((paths) => {
         if (paths?.length) onFiles((current) => [...current, ...pathsToPending(kind, paths)])
-        inputRef.current?.focus()
+        input?.focus()
       })
   }
   const formRef = useRef<HTMLFormElement>(null)
@@ -339,11 +334,7 @@ export function Composer({
         <PendingFiles
           files={files}
           onRemove={(index) =>
-            onFiles((current) => {
-              const gone = current[index]
-              if (gone?.preview) URL.revokeObjectURL(gone.preview)
-              return current.filter((_, at) => at !== index)
-            })
+            onFiles((current) => current.filter((_, at) => at !== index))
           }
         />
         <Label htmlFor="composer" className="sr-only">

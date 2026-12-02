@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Copy, Download, Film, TriangleAlert } from "lucide-react"
 
+import { useProjectId } from "@/components/room/project-context"
 import { inOpenProject } from "@/components/room/api"
 import type { Attachment } from "@/lib/types"
 
@@ -33,7 +34,8 @@ export function VideoCard({ item }: { item: Attachment }) {
   const video = useRef<HTMLVideoElement>(null)
   const [length, setLength] = useState<number>()
   const [broken, setBroken] = useState(false)
-  const url = inOpenProject(`/api/v1/files?path=${encodeURIComponent(item.path)}`)
+  const project = useProjectId()
+  const url = inOpenProject(`/api/v1/files?path=${encodeURIComponent(item.path)}`, project)
 
   useEffect(() => {
     const onOther = (event: Event) => {

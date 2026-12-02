@@ -676,7 +676,7 @@ export function dbDeleteProject(projectId: string) {
   }
 }
 
-export function dbResetProjectRoom(projectId: string) {
+export function dbResetProjectRoom(projectId: string, rev: number) {
   const seatRows = stmt("SELECT id FROM seats WHERE project_id = ?").all(projectId)
   inTransaction(() => {
     stmt("DELETE FROM seats WHERE project_id = ?").run(projectId)
@@ -684,7 +684,7 @@ export function dbResetProjectRoom(projectId: string) {
     stmt("DELETE FROM tasks WHERE project_id = ?").run(projectId)
     stmt("DELETE FROM lane_queue WHERE project_id = ?").run(projectId)
     stmt("DELETE FROM lane_state WHERE project_id = ?").run(projectId)
-    stmt("UPDATE projects SET rev = 0, seq = 0, summary_json = NULL, summary_skip_seq = NULL, relay_closed = 0 WHERE id = ?").run(projectId)
+    stmt("UPDATE projects SET rev = ?, seq = 0, summary_json = NULL, summary_skip_seq = NULL, relay_closed = 0 WHERE id = ?").run(rev, projectId)
   })
   for (const row of seatRows) {
     rmSync(seatMarkdownPath(String(row.id)), { force: true })

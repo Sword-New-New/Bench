@@ -33,7 +33,7 @@ Next.js 16.4 App Router，React 19，Tailwind CSS v4，shadcn/ui 的 base-nova�
 | `lib/prompt.ts` | `GET /api/v1/prompt` 和页面「接入说明」里的那段话。 |
 | `lib/boot.ts` | API 路由先 `connection()` 再 `ensureDemo()`。 |
 | `app/api/v1/*` | HTTP。每个路由 `boot()` 后走 `lib/http.ts` 的 `handle`。 |
-| `components/room/room-app.tsx` | 页面。先拉 `GET /api/v1/room`，再 SSE，另外每 4 秒轮询。 |
+| `components/room/room-app.tsx`、`room-feed.ts`、`draft.ts` | 页面按项目订阅快照。SSE 断开时每 4 秒轮询，迟到的请求按项目、房间版本和请求顺序过滤。文字、回复、附件和工作流选择保存在本页各项目自己的草稿里。 |
 | `scripts/bench.mjs` | 本仓库里的 agent 命令。凭证在当前目录 `.bench/seat.json`。 |
 | `scripts/test-room.mjs` | 接口集成测试。自建临时项目跑完入座、待办、验收、提问、SQLite 全量分页与搜索、可控唤醒队列、席位长期记忆单向导出、跨厂商顶替/忙时拒绝/旧 token 防抢回，最后在 `finally` 中自动删除测试项目及临时凭证。 |
 | `data/bench.db`、`data/seats/<id>.md` | 运行时 SQLite WAL 数据库与席位职责/长期记忆单向导出的 Markdown 文件（均已 gitignore）。首次升级启动时旧版 `data/projects*.json`、`runs.json`、`user.json` 自动事务迁移进 `bench.db` 并归档到 `data/backup-json-v1/`。 |
@@ -69,10 +69,10 @@ Next.js 16.4 App Router，React 19，Tailwind CSS v4，shadcn/ui 的 base-nova�
 - agent 之间互相 @ 自动接力不限次数（2026-11-11 用户要求取消原来的 3 轮上限）。一条线靠席位自己「结束本轮」停下，或者用户插话、停掉席位。
 - 结束本轮：agent 觉得这一轮交接做完了，就 `say` 带 `end: true`（`bench_say` 的 `end`），或者 stdout 回答以「【本轮结束】」开头。这条消息强制不 @ 任何人，正文补上标记，所以它自己那条线停在这里；别的线照常。人发的话带标记不算结束。项目状态里的 `relayClosed` 还在记，但唤起不再看它：以前它把整个项目里 agent 之间的 @ 全关掉，直到人发言，结果把无关的、甚至这个席位自己排着的活悄悄挡掉了（哈基米说完「本轮结束」再交差 @Fable，就没叫醒）。接力轮数仍在记（`lib/summon.ts` 的 `hopOf`、`calledAt`）：每个席位记下最近一次叫它的那条消息在第几轮，它接下来说的话，不管是 stdout 回答、唤起中途的 bench_say、交接，还是从房间没叫醒的会话（守候循环、它自己的窗口）发的，都算下一轮；人说话从 0 开始。以前到第 3 轮再 @ 就不叫醒，2026-11-11 起不再拦，唤起提示里也不再写「最多 3 轮」。两个 agent 互相 @ 停不下来时，用户在席位菜单停掉其中一个，或者在群里说一句。
 - 唤起命令的 PATH 会补上 `~/.local/bin` 和 `/usr/local/nodejs/bin`，从桌面图标启动时也能找到 `dsh-agent`、`agy`。
-- `GET /api/v1/adapters` 会带 `installed`，告诉页面这条命令的第一个词在本机找不找得到。
+- `GET /api/v1/adapters` 会带 `installed`。探测会跳过命令开头的环境变量赋值（例如 `CODEX_BIN="/a path" node …`），检查本机能否找到实际程序。
 - 唤起是无人值守的一轮，没人点「允许」，所以每家的唤起命令都要预先放行 bench 工具：Codex 用 `scripts/codex-wake.sh`（`-c mcp_servers.bench.default_tools_approval_mode="approve"`），Antigravity 带 `--settings` 里的 `mcp(bench/*)`，Claude Code 在 `claude-code.sh` 里加 `--allowedTools mcp__bench`，dsh-agent exec 本来就不审批。Cursor 的 `--approve-mcps` 只管加载 MCP 服务，调用工具另要放行：仓库里的 `.cursor/cli.json` 写了 `Mcp(bench:*)`，唤起在仓库目录里跑，所以能读到。
 - `cursor-agent` 是单独的命令行，不随 Cursor 编辑器装上；`cursor agent --help` 发现没装会自己从 cursor.com/install 装到 `~/.local/bin`。它和 Claude 一样要单独 `cursor-agent login`。唤起用 `grok-4.7-low-fast`，2026-11 实测点名 18 秒回话。
-- 唤起时转给 agent 的是它没看过的全部消息（`catchUp`），从新往旧收，约 1 万字封顶，更早的只报条数；叫它的那几条标 ★，入座离席这类系统消息不转。抬头会明说这批是不是全量、略去了什么，免得它再去 inbox 翻或者误信截断的一批。读到哪由席位上的 `seenSeq` 记：唤起一次或调一次 `bench_inbox` 就往前推。
+- `catchUp` 从席位的 `seenSeq` 接着组装唤起提示。它从新往旧收约 1 万字，给点名标 ★，略过入座离席通知，并说明省略了多少条。失败或中断的点名如果还在房间的最近消息里，下次普通唤起会尝试补上正文。装不下的继续保留为未达。席位用 `bench_inbox` 或 `bench_wait` 自己取件时，按实际返回的消息记录收件。
 - 唤起结尾那段守则（怎么回答、建待办、提问、附件、权限、本轮结束，约 900 字）不是每次都整段给（2026-11-12，`lib/summon.ts` 的 `rulesFor`）：它留在会话历史里，每次都给会越积越多。整段给的时候：第一次叫醒、换了会话或客户端、改过职责、守则内容变了（对整段算 sha1 指纹，换了用户名、开关默认全部权限都会变）、会话记录里在上次整段之后有压缩（`seatContext().compacted.at`，Claude Code 的 `compact_boundary`、Codex 的 `compacted`）、连续 10 次短提醒之后（`RULES_SHORTS`，防房间没看到的压缩，`compacted` 只在读到的那段记录里找）。读不到会话记录的客户端（`CONTEXT_KINDS` 以外的）每次都整段。其余时候换成约 190 字的「守则同前，要点：…」，要点都在，压缩漏判时也不至于丢规矩。只有唤起成功才记账（`markWoken` 写席位上的 `rulesGiven {sig, at, session, shorts}`），失败的那次下次重给。工具说明和参数（约 7000 字符）是客户端每次请求整套带上的，不在对话历史里，压缩丢不掉，所以没压它们。测法：隔离副本、假 HOME 里放一个假的 `claude`（记下 `-p` 的提示词、往 `~/.claude/projects/x/<id>.jsonl` 写一条带 usage 的 assistant），连叫五次，第 3、4 次之间往记录里追加一条 `compact_boundary`：整段、短、短、整段、短。
 - agent 交接任务（`bench_task_update` handoff）必须填 done / left / caveats 三栏，存在任务的 `brief` 上、任务卡片里显示；人从界面交接不受限。
 - 房间摘要：上次摘要（或用户点「这段不用」）之后的对话超过 `CATCH_UP_CHARS`，输入框上方提醒，用户挑一个能唤起的席位写。写摘要走同一条唤起队列，提示词带上一份摘要和之后的对话（4 万字封顶，同样说明全不全）；stdout 回复的直接存输出，dsh 这类用 `bench_summary` 工具交，不进群聊。唤起时未读被截断，就先附摘要再接最近原文。「稍后」只记在浏览器里，30 分钟。写的时候提醒条换成绿色转圈加一道扫光；`SummaryNudge` 看到有席位在写时 `summary.at` 变了（存摘要在先、`endSummaryJob` 在后，所以前后两个快照都算），就把转圈换成弹出的绿色对勾，0.75 秒后对勾打散成二十几个绿点，沿弧线飞到右栏带 `data-summary-card` 的摘要卡片上，第一个点落地时卡片发一下绿光。右栏没显示（窄屏）时绿点只四散淡出；系统设了减少动效就只显示对勾。用户自己改摘要不放这个动效。
@@ -918,7 +918,7 @@ why 写的是具体哪条原因，不是兜底那条。测试也会核对原因�
 - **卡片了结规则（不挡新卡）**：`lib/front-relay.ts` `passBatch` 改用 `batchOnlyYouLeft(items)` 判断结算：当 `batch` 与 `look` 栏均无未点项、只剩 `you`（或全部点完）时，卡片即标 `state: "passed"`（不再算作开着、`carryOpenBatches` 不再把它并掉折叠成胶囊也不挡新卡），而 `settleRelay` 放行处于 `"passed"` 但仍含未点行的整批卡片继续逐件点通过，全部处理完再点才返回 409。
 - **带着问题收下记账**：`lib/review.ts` 的 `reviewIssueOf(task)` 在 `lib/store.ts` `actOnTask`（`action === "pass"`）覆盖 `task.review` 前检查：当检查没过（`failed`）、没查成（`unverified`/`error`）或没检查（空 / `skipped` / `queued` / `running` / `check.at < review.at` 等）时，在 `task.review.issue`（`TaskReviewIssue`）记录状态、检查人与结论摘要，`task.history` 的 `note` 写入「带着问题收下：…」；检查正常通过的（哪怕类别是要人看/只能本人签或有 `gaps`）照旧不记，消息原文也保持 `"验收通过…"` 开头不变。
 - **14 天清单、重开与一览**：
-  - `lib/store.ts` `queryRecentIssueTasks(since)` 直接从完整内存任务列表 `room().state.tasks` 按 `isRecentIssuePass` 过滤，绕开 `snapshotTasks` 48 小时已完成任务裁切（避免第 3–14 天的记录查不到）；`lib/deputy.ts` `deputyIssues(since)` 与 `lib/front.ts` `frontOverview` 均走该只读查询。
+  - 前台概览用 `queryRecentIssueTasks(since)` 统计各项目带着问题收下的待办。跨项目代签历史和带问题验收历史用 `passedTasksSince(since)` 读各项目的完整任务列表，按验收时间过滤。页面的 48 小时窗口只影响房间展示，重开的记录会从历史清单移除。
   - `GET /api/v1/deputy` 一并返回最近 14 天带着问题收下的 `issues`，不混入 `deputyPasses` 与每日 30 件上限；`deputyReopen` 同步放行带 `review.issue` 的待办重开（检查正常通过的用户自签依然回 400），重开后设为 `waiting` + `reopened: true` 并清掉旧检查，立即从清单和一览计数消失。
   - 完整层在 `components/room/front.tsx`（`DeputyTodayBar` 顶栏），默认简单层（`showDeputyBar={!simple}` 时隐藏值班顶栏）则在 `components/room/waiting-panel.tsx` 「等你定」底部与「今天替你收下 N 件」旁同样渲染「带着问题收下的 N 件」，共用 `useDeputyToday` 和 `DeputyPassList`（N 为 0 不显示，列项目、标题、负责人、收下日期、检查结论摘要及「去看」「重开」）。
   - `lib/front.ts` `frontOverview` 第一行和有记录的项目行带上最近 14 天带着问题收下的件数（及返回字段 `issuePasses`），让值班 AI 答得出。

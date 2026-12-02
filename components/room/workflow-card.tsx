@@ -4,7 +4,7 @@ import { useState, type CSSProperties } from "react"
 import { ChevronDown, ChevronUp } from "lucide-react"
 
 import { seatLook } from "@/components/room/bits"
-import { draft } from "@/components/room/draft"
+import { useProjectDraft } from "@/components/room/project-context"
 import { goto } from "@/components/room/refs"
 import type { Message, PublicAgent, Workflow, WorkflowKind } from "@/lib/types"
 import { workflowStages } from "@/lib/workflow-shared"
@@ -200,6 +200,7 @@ export function WorkflowCard({
   messages: Message[]
   agents: PublicAgent[]
 }) {
+  const draft = useProjectDraft()
   const [showPrompt, setShowPrompt] = useState(false)
   const parsed = parseWorkflowMessage(message)
   const meta = WORKFLOW_META[parsed.kind]
@@ -506,7 +507,7 @@ export function WorkflowCard({
                 background: `color-mix(in srgb, ${meta.accent} 16%, transparent)`,
                 color: meta.accent,
               }}
-              onClick={() => draft.set(nudge.text)}
+              onClick={() => draft?.setText(nudge.text)}
             >
               {nudge.label}
             </button>

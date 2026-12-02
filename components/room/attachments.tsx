@@ -17,42 +17,17 @@ import {
   X,
 } from "lucide-react"
 
+import { useProjectId } from "@/components/room/project-context"
 import { api, inOpenProject } from "@/components/room/api"
 import { AudioCard } from "@/components/room/audio-card"
 import { VideoCard } from "@/components/room/video-card"
 import { mediaKind } from "@/lib/media"
 import type { Attachment } from "@/lib/types"
+import type { Pending } from "@/components/room/draft"
 
 // Files, folders and images going out with a message. Picked from disk they
 // travel as their own path; pasted or dropped, the room saves a copy first
 // (app/api/v1/files) and the message carries that.
-
-export type Pending = Attachment & {
-  // A pasted image shows from memory before it is sent.
-  preview?: string
-  uploading?: boolean
-}
-
-const UPLOAD_LIMIT = 25 * 1024 * 1024
-
-function base64(file: Blob) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""))
-    reader.onerror = () => reject(reader.error ?? new Error("读不出这个文件"))
-    reader.readAsDataURL(file)
-  })
-}
-
-export async function uploadFile(file: File) {
-  if (file.size > UPLOAD_LIMIT) throw new Error(`${file.name} 超过 25 MB，请用回形针从磁盘选，房间只传路径`)
-  const name = file.name || (file.type.startsWith("image/") ? `粘贴的图片.${file.type.split("/")[1] ?? "png"}` : "粘贴的文件")
-  const result = await api<{ attachment: Attachment }>("/api/v1/files", {
-    method: "POST",
-    body: JSON.stringify({ as: "human", name, type: file.type, data: await base64(file) }),
-  })
-  return result.attachment
-}
 
 export function pathsToPending(pick: "files" | "dirs", paths: string[]): Pending[] {
   return paths.map((file) => ({
@@ -83,8 +58,8 @@ export function previewText(message: { text: string; attachments?: Attachment[] 
   return `${label} ${first.name}${more}`
 }
 
-export function imageUrl(file: string) {
-  return inOpenProject(`/api/v1/files?path=${encodeURIComponent(file)}`)
+function imageUrl(file: string, project: string | null) {
+  return inOpenProject(`/api/v1/files?path=${encodeURIComponent(file)}`, project)
 }
 
 function size(bytes?: number) {
@@ -152,6 +127,7 @@ function ImageViewer({
   onIndex: (index: number) => void
   onClose: () => void
 }) {
+  const project = useProjectId()
   const item = images[index]
   const many = images.length > 1
   // Each picture starts upright.
@@ -221,7 +197,7 @@ function ImageViewer({
       <div className="pointer-events-none absolute inset-x-0 top-0 bottom-16 flex items-center justify-center">
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={imageUrl(item.path)}
+          src={imageUrl(item.path, project)}
           alt={item.name}
           // Turned sideways, the picture's width runs up the screen.
           className={`pointer-events-auto rounded-lg object-contain shadow-2xl transition-transform duration-200 ${
@@ -256,7 +232,7 @@ function ImageViewer({
           <RotateCw className="size-4" />
         </button>
         <a
-          href={`${imageUrl(item.path)}&download=1`}
+          href={`${imageUrl(item.path, project)}&download=1`}
           download={item.name}
           className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-white/10"
           title="保存原图到本地"
@@ -283,6 +259,7 @@ function ImageViewer({
 // A folded message keeps its attachments folded too: one small chip each, and
 // a click on any opens the message, players and pictures included.
 function FoldedFiles({ files, align, onOpen }: { files: Attachment[]; align: "start" | "end"; onOpen: () => void }) {
+  const project = useProjectId()
   return (
     <div className={`mt-1.5 flex flex-wrap gap-1.5 ${align === "end" ? "justify-end" : ""}`}>
       {files.map((item) => (
@@ -295,7 +272,7 @@ function FoldedFiles({ files, align, onOpen }: { files: Attachment[]; align: "st
         >
           {item.kind === "image" ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={imageUrl(item.path)} alt="" loading="lazy" className="size-5 shrink-0 rounded-full object-cover" />
+            <img src={imageUrl(item.path, project)} alt="" loading="lazy" className="size-5 shrink-0 rounded-full object-cover" />
           ) : (
             <span className="grid size-5 shrink-0 place-items-center rounded-full bg-muted">
               {item.kind === "video" ? (
@@ -326,6 +303,7 @@ export function MessageFiles({
   // Set while the message is folded: opens it.
   folded?: () => void
 }) {
+  const project = useProjectId()
   const images = files.filter((item) => item.kind === "image")
   const sounds = files.filter((item) => item.kind === "audio")
   const videos = files.filter((item) => item.kind === "video")
@@ -346,7 +324,7 @@ export function MessageFiles({
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={imageUrl(item.path)}
+                src={imageUrl(item.path, project)}
                 alt={item.name}
                 loading="lazy"
                 className="max-h-56 max-w-[min(100%,20rem)] rounded-xl border object-cover"

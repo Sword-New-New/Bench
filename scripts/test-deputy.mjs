@@ -553,6 +553,26 @@ const recheckIssue = taskOf(mixYou)
 store.inProject(biz.id, () => store.setTaskCheck(mixYou, recheckIssue.check.at, { state: "passed", by: checker.agent.id, name: checker.agent.name, kind: "run" }))
 check(autoPass(mixYou) === null && taskOf(mixYou).review.state === "waiting", "带问题重开后没再请验收前，房间不会自动收下")
 
+// A pass older than the room's display window still belongs in its history.
+const historicalAt = Date.now() - 3 * DAY_MS
+const historicalId = store.inProject(other.id, () => {
+  const clock = Date.now
+  try {
+    Date.now = () => historicalAt
+    const { task } = store.createTask({ ...human, title: "上周核对完成的清单" })
+    store.deputyPass(task.id, { seatId: "room", seatName: "前台", why: "复验通过" })
+    return task.id
+  } finally {
+    Date.now = clock
+  }
+})
+check(!taskOf(historicalId, other), "三天前完成的代签待办已退出页面快照")
+const historical = deputy.deputyPasses(historicalAt).find((row) => row.taskId === historicalId)
+check(historical?.project === other.id && historical.at === historicalAt, "历史查询包含三天前的代签，含 since 边界")
+check(!deputy.deputyPasses(historicalAt + 1).some((row) => row.taskId === historicalId), "代签历史排除早于 since 的记录")
+deputy.reopenDeputy({ ...human, project: other.id, taskId: historicalId })
+check(!deputy.deputyPasses().some((row) => row.taskId === historicalId), "已重开的历史代签从清单移除")
+
 if (failed) {
   console.log(`deputy: ${failed} failed`)
   process.exit(1)

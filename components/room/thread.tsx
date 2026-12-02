@@ -17,6 +17,7 @@ import { expandMessage, openFold, SummaryButton, SummaryLine, useSummary } from 
 import { ProgressView } from "@/components/room/progress"
 import { GOTO_EVENT, type Goto } from "@/components/room/refs"
 import { Reveal } from "@/components/room/reveal"
+import { useProjectDraft, useProjectId } from "@/components/room/project-context"
 import { WorkflowCard } from "@/components/room/workflow-card"
 import { Button } from "@/components/ui/button"
 import type { Digest } from "@/lib/digest"
@@ -92,6 +93,7 @@ export function Thread({
   // Nobody at the desk yet: open a session to sit there.
   onStaff?: () => void
 }) {
+  const project = useProjectId()
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   // A smooth scroll we started is still moving; it passes through spots far
@@ -242,6 +244,7 @@ export function Thread({
     setLoadingOlder(true)
     try {
       const data = await api<{ raw?: Message[]; hasMore: boolean }>("/api/v1/messages", {
+        project,
         method: "POST",
         body: JSON.stringify({
           as: "human",
@@ -259,7 +262,7 @@ export function Thread({
         setLimit((value) => value + fetched.length)
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "加载历史消息没成功")
+      if (scroller.current) toast.error(error instanceof Error ? error.message : "加载历史消息没成功")
     } finally {
       setLoadingOlder(false)
     }
@@ -273,6 +276,7 @@ export function Thread({
     const timer = window.setTimeout(() => {
       setSearching(true)
       api<{ raw?: Message[] }>("/api/v1/messages", {
+        project,
         method: "POST",
         body: JSON.stringify({ as: "human", q, about: focusName || undefined, limit: 40, raw: true }),
       })
@@ -290,7 +294,7 @@ export function Thread({
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [searchOpen, searchQuery, focusName])
+  }, [searchOpen, searchQuery, focusName, project])
 
   // Bring in the messages just above the hole's lower edge, 80 at a time,
   // until they reach the island above it and the two join.
@@ -299,6 +303,7 @@ export function Thread({
     setFilling(true)
     try {
       const data = await api<{ raw?: Message[] }>("/api/v1/messages", {
+        project,
         method: "POST",
         body: JSON.stringify({ as: "human", before: gap.hi, about: focusName || undefined, limit: 80, raw: true }),
       })
@@ -311,7 +316,7 @@ export function Thread({
       addSpans([[Math.min(...fetched.map((message) => message.seq)), gap.hi]])
       setLimit((value) => value + fetched.length)
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "加载中间的消息没成功")
+      if (scroller.current) toast.error(error instanceof Error ? error.message : "加载中间的消息没成功")
     } finally {
       setFilling(false)
     }
@@ -323,6 +328,7 @@ export function Thread({
     if (!messages.some((m) => m.id === hit.id)) {
       try {
         const data = await api<{ raw?: Message[] }>("/api/v1/messages", {
+          project,
           method: "POST",
           body: JSON.stringify({ as: "human", chain: hit.id, raw: true }),
         })
@@ -336,6 +342,7 @@ export function Thread({
         setLimit((v) => v + PAGE)
       }
       setTimeout(() => {
+        if (!scroller.current) return
         window.dispatchEvent(new CustomEvent<Goto>(GOTO_EVENT, { detail: { kind: "message", id: hit.id } }))
       }, 60)
       return
@@ -1359,16 +1366,14 @@ function Quiet({ agent, now }: { agent: PublicAgent; now: number }) {
 
 // ---- recall ----
 
-// The page puts a recalled message's words back in the composer through this.
-export const EDIT_EVENT = "bench-edit-draft"
-
 // What was taken back from this page, for 「重新编辑」. Only here: the room
 // itself keeps nothing of it.
 const recalledHere = new Map<string, string>()
 
-async function recallMessage(message: Message) {
+async function recallMessage(message: Message, project: string | null) {
   try {
     const result = await api<{ original: { text: string } }>("/api/v1/recall", {
+      project,
       method: "POST",
       body: JSON.stringify({ as: "human", id: message.id }),
     })
@@ -1379,11 +1384,12 @@ async function recallMessage(message: Message) {
 }
 
 function RecallButton({ message }: { message: Message }) {
+  const project = useProjectId()
   return (
     <button
       type="button"
       className="flex items-center gap-1 rounded-md px-1 text-[0.6875rem] text-muted-foreground hover:bg-muted hover:text-foreground"
-      onClick={() => void recallMessage(message)}
+      onClick={() => void recallMessage(message, project)}
       aria-label="撤回这条"
     >
       <Undo2 className="size-3" />
@@ -1393,6 +1399,7 @@ function RecallButton({ message }: { message: Message }) {
 }
 
 function RecalledLine({ message, inChain = false }: { message: Message; inChain?: boolean }) {
+  const draft = useProjectDraft()
   const words = recalledHere.get(message.id)
   return (
     <p
@@ -1404,7 +1411,7 @@ function RecalledLine({ message, inChain = false }: { message: Message; inChain?
         <button
           type="button"
           className="ml-1.5 font-medium text-primary underline-offset-2 hover:underline"
-          onClick={() => window.dispatchEvent(new CustomEvent(EDIT_EVENT, { detail: words }))}
+          onClick={() => draft?.setText(words)}
         >
           重新编辑
         </button>
@@ -1745,33 +1752,25 @@ function LiveModelTag({
   const editable = Boolean(agent.agentName && !agent.demo)
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
-  const [catalog, setCatalog] = useState<LiveModelCatalog | null>(() =>
-    agent.agentName ? (liveCatalogCache.get(agent.agentName) ?? null) : null,
-  )
-  const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState<{ kind: string; catalog: LiveModelCatalog } | null>(null)
+  const catalog = liveCatalogCache.get(agent.agentName) ?? (loaded?.kind === agent.agentName ? loaded.catalog : null)
+  const loading = open && !catalog
   const [saving, setSaving] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!open || !agent.agentName) return
-    const cached = liveCatalogCache.get(agent.agentName)
-    if (cached) {
-      setCatalog(cached)
-      return
-    }
+    const kind = agent.agentName
+    if (liveCatalogCache.has(kind)) return
     let stop = false
-    setLoading(true)
-    api<LiveModelCatalog>(`/api/v1/models?kind=${encodeURIComponent(agent.agentName)}`)
+    api<LiveModelCatalog>(`/api/v1/models?kind=${encodeURIComponent(kind)}`)
       .then((data) => {
-        liveCatalogCache.set(agent.agentName, data)
-        if (!stop) setCatalog(data)
+        liveCatalogCache.set(kind, data)
+        if (!stop) setLoaded({ kind, catalog: data })
       })
       .catch(() => {
-        if (!stop) setCatalog({ models: [], fallback: null, efforts: [], speeds: [] })
-      })
-      .finally(() => {
-        if (!stop) setLoading(false)
+        if (!stop) setLoaded({ kind, catalog: { models: [], fallback: null, efforts: [], speeds: [] } })
       })
     return () => {
       stop = true
@@ -1828,6 +1827,7 @@ function LiveModelTag({
       const top = below + estHeight > window.innerHeight - 8 ? Math.max(8, rect.top - estHeight - 6) : below
       setPos({ left, top })
     }
+    setLoaded(null)
     setOpen(true)
   }
 

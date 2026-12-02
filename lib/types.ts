@@ -244,6 +244,8 @@ export type Message = {
   // Seats that were already working when it called them and got it mid-run
   // (lib/summon.ts takeQueued), instead of after their turn.
   reached?: { id: string; name: string; at: number }[]
+  // Seats that explicitly retrieved this call in an inbox or wait response.
+  inboxReadBy?: string[]
   // What became of its call to each seat it woke, or tried to.
   calls?: Call[]
   // An agent saying its round of handoffs is over: it mentions nobody, and

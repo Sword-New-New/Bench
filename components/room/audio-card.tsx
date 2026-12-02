@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react"
 import { AudioLines, Download, Loader2, Pause, Play } from "lucide-react"
 
+import { useProjectId } from "@/components/room/project-context"
 import { inOpenProject } from "@/components/room/api"
 import type { Attachment } from "@/lib/types"
 
@@ -38,7 +39,8 @@ export function AudioCard({ item }: { item: Attachment }) {
   const [length, setLength] = useState(Number.NaN)
   const [speed, setSpeed] = useState(1)
   const [broken, setBroken] = useState(false)
-  const src = inOpenProject(`/api/v1/files?path=${encodeURIComponent(item.path)}`)
+  const project = useProjectId()
+  const src = inOpenProject(`/api/v1/files?path=${encodeURIComponent(item.path)}`, project)
 
   // Another card started: this one stops.
   useEffect(() => {

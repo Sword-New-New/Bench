@@ -48,7 +48,7 @@ import { enqueuePushEvent } from "@/lib/push"
 import { activeRun, getRunLive, setRunLive } from "@/lib/runs"
 import { liveLine } from "@/lib/events"
 import { seatState } from "@/lib/status"
-import { owedTasks, owesOf, settledCallSeq } from "@/lib/owes"
+import { isOwedCall, legacySettledCallSeq, owedTasks, owesOf } from "@/lib/owes"
 import { terminalOpen } from "@/lib/terminal-state"
 import { awaitingReview, checkStaleMs, isRecentIssuePass, isReviewStep, reviewAsked, reviewIssueOf } from "@/lib/review"
 import { firstLine, liveToolLine, plainFault, plainRefusal } from "@/lib/plain"
@@ -136,12 +136,12 @@ type Agent = Omit<
   status: AgentStatus
   // When `status` was last said, by the seat or by the room for it.
   statusAt?: number
-  // When a wake of it last ended well: calls that failed before then have
-  // been made up for (its next wake hands it everything it has not read).
+  // Historical evidence from before room calls were acknowledged individually.
   wokeAt?: number
+  legacySettledSeq?: number
   agentName?: string
   session?: string
-  // The last message seq this seat has been shown, by its inbox or a wake.
+  // Cursor for assembling the next prompt; a prepared wake can still fail.
   seenSeq?: number
   // Sessions the room created itself: the folder it works in, and whether it
   // has not been woken yet (its session only exists after the first wake).
@@ -191,6 +191,7 @@ type State = {
 type Room = {
   id: string
   state: State
+  initializedCallReceipts?: boolean
   // In-memory only. waiting: seats blocked in a wait call right now.
   // standby: seats that run a wait loop, until this time; the room delivers
   // to them through the loop instead of waking them with a command.
@@ -357,7 +358,15 @@ function room(): Room {
   const rt = runtime()
   const id = rt.scope.getStore()
   const found = id ? rt.rooms.get(id) : undefined
-  if (found) return found
+  if (found) {
+    if (!found.initializedCallReceipts) {
+      for (const seat of found.state.agents) {
+        seat.legacySettledSeq ??= legacySettledCallSeq(seat.id, found.state.messages)
+      }
+      found.initializedCallReceipts = true
+    }
+    return found
+  }
   throw new ApiError(400, id ? "这个项目不在了" : "没指明是哪个项目")
 }
 
@@ -527,11 +536,10 @@ export function setTaskCheck(taskId: string, at: number, check: Partial<TaskChec
   const next: TaskCheck = { ...task.check, ...check, at }
   if ("kind" in check && !check.kind) delete next.kind
   if ("gaps" in check && !check.gaps) delete next.gaps
-  task.check = next
-  task.updatedAt = Date.now()
-  dbPutTask(current.id, task)
-  commit()
-  return task
+  const updated = { ...task, check: next, updatedAt: Date.now() }
+  // Progress for an existing request keeps its place in the room's activity sequence.
+  saveTaskChange(updated, current.state)
+  return updated
 }
 
 // A request for review the checker should look at: lib/summon.ts takes it.
@@ -1140,9 +1148,25 @@ export function queryRecentIssueTasks(since: number): Task[] {
   return room().state.tasks.filter((t) => isRecentIssuePass(t, since))
 }
 
-export function getTaskById(taskId: string): Task {
+// Cross-project sign-off history uses the review date, independent of the room's display window.
+export function* passedTasksSince(since: number) {
+  const { projects, rooms } = runtime()
+  for (const project of projects) {
+    if (project.front) continue
+    for (const task of rooms.get(project.id)?.state.tasks ?? []) {
+      const review = task.review
+      if (review?.state === "passed" && review.at >= since) yield { project, task, review }
+    }
+  }
+}
+
+export function findTaskById(taskId: string): Task | undefined {
   const clean = taskId.trim()
-  const found = room().state.tasks.find((t) => t.id === clean)
+  return room().state.tasks.find((task) => task.id === clean)
+}
+
+export function getTaskById(taskId: string): Task {
+  const found = findTaskById(taskId)
   if (!found) throw new ApiError(404, "这个项目里没有这条待办")
   return found
 }
@@ -1157,10 +1181,7 @@ export function snapshot(): RoomSnapshot {
   const totalMessages = dbCountMessages(current.id)
   const seats = state.agents.map((agent) => present(agent))
   const owed = owesOf(
-    seats.map((seat) => {
-      const raw = findAgent(seat.id)
-      return { seat, wokeAt: raw?.wokeAt, seenSeq: raw?.seenSeq }
-    }),
+    seats.map((seat) => ({ seat, legacy: findAgent(seat.id) })),
     state.tasks,
     state.messages,
     openAsks,
@@ -1263,6 +1284,10 @@ function findMessageAny(id: string | undefined): Message | undefined {
   if (!id) return undefined
   const current = room()
   return current.state.messages.find((item) => item.id === id) ?? dbGetMessage(current.id, id) ?? undefined
+}
+
+export function readInInbox(messageId: string, seatId: string) {
+  return findMessageAny(messageId)?.inboxReadBy?.includes(seatId) === true
 }
 
 // The message this one answers, if it is still in the room.
@@ -1442,7 +1467,8 @@ export function markCalls(
       const name = agent?.name ?? before?.name
       if (!name) continue
       const call: Call = { id: agentId, name, state, at }
-      const runId = extra.runId ?? before?.runId
+      // A direct pickup (terminal or wait loop) belongs to no old CLI attempt.
+      const runId = extra.runId ?? (state === "picked" && !extra.run ? undefined : before?.runId)
       if (runId) call.runId = runId
       if (extra.note) call.note = clip(extra.note, 160)
       target.calls = [...(target.calls ?? []).filter((item) => item.id !== agentId), call]
@@ -1481,9 +1507,9 @@ export function saidInRun(agentId: string, runId: string) {
 // its own window): the calls it took there count as answered.
 export function settleCalls(agentId: string) {
   const ids = room().state.messages
-    .filter((message) => message.calls?.some((call) => call.id === agentId && !call.runId && (call.state === "picked" || call.state === "held")))
+    .filter((message) => message.calls?.some((call) => call.id === agentId && !call.runId && call.state === "picked"))
     .map((message) => message.id)
-  markCalls(ids, agentId, "answered", { from: ["picked", "held"] })
+  markCalls(ids, agentId, "answered", { from: ["picked"] })
 }
 
 // A wake of the room's ended for this seat, however it went.
@@ -2025,15 +2051,10 @@ export function requireAnySeat(input: unknown): {
   }
 }
 
-// Calls in the current project that failed, were cut short on restart, or are
-// retrying right now, excluding failed/cut calls already superseded by a later
-// successful wake of that seat. Read-only.
+// Retrying calls and failed or interrupted calls still awaiting delivery.
 export function brokenCallsInRoom() {
   const current = room()
-  const wokeBySeat = new Map(current.state.agents.map((a) => [a.id, a.wokeAt ?? 0]))
-  const clearedBySeat = new Map(
-    current.state.agents.map((a) => [a.id, settledCallSeq(a.id, a.seenSeq, current.state.messages)]),
-  )
+  const seats = new Map(current.state.agents.map((a) => [a.id, a]))
   const out: {
     messageId: string
     seq: number
@@ -2048,11 +2069,7 @@ export function brokenCallsInRoom() {
   for (const message of current.state.messages) {
     if (message.recalled) continue
     for (const call of message.calls ?? []) {
-      if (call.state !== "failed" && call.state !== "cut" && call.state !== "retrying") continue
-      if (
-        call.state !== "retrying" &&
-        (call.at <= (wokeBySeat.get(call.id) ?? 0) || message.seq <= (clearedBySeat.get(call.id) ?? 0))
-      ) {
+      if (call.state !== "retrying" && !isOwedCall(message, call, seats.get(call.id))) {
         continue
       }
       out.push({
@@ -2197,6 +2214,7 @@ export function join(input: unknown) {
   checkFrontSeat()
   const agent: Agent = {
     id: uid("a"),
+    legacySettledSeq: 0,
     token: randomBytes(18).toString("hex"),
     name,
     model,
@@ -2299,7 +2317,6 @@ export function markWoken(
   if (wokenLink && (agent.agentName !== wokenLink.agentName || agent.session !== wokenLink.session)) {
     return
   }
-  agent.wokeAt = Date.now()
   // What the wake said of the house rules: whole (from now on the reference)
   // or the short reminder.
   if (rules) {
@@ -2570,7 +2587,10 @@ export function say(input: unknown, { final = false, workflow }: { final?: boole
     runEnd: (final && Boolean(agent && activeRun(agent.id))) || undefined,
     gist: agent ? gistFor(said.text) : undefined,
   })
-  if (agent) agent.lastSeenAt = Date.now()
+  if (agent) {
+    agent.lastSeenAt = Date.now()
+    if (asked) markCalls([asked], agent.id, "answered", { from: ["failed", "cut", "picked", "held"] })
+  }
   if (actor.type === "human" && replyTo) answerAsk(replyTo, message)
   commit()
   runtime().bus.emit("message", message)
@@ -2974,21 +2994,44 @@ export function markInterruptedResumed(runId: string, at: number) {
   }
 }
 
-function appendMessage(input: Omit<Message, "id" | "seq" | "createdAt">) {
-  const current = room()
-  const message: Message = {
-    ...input,
-    id: uid("m"),
-    seq: nextSeq(),
-    createdAt: Date.now(),
-  }
-  dbPutMessage(current.id, message)
-  const state = current.state
+type MessageDraft = Omit<Message, "id" | "seq" | "createdAt">
+
+function cacheMessage(state: State, message: Message) {
   state.messages.push(message)
   if (state.messages.length > HOT_MESSAGES) {
     state.messages.splice(0, state.messages.length - HOT_MESSAGES)
   }
+}
+
+function appendMessage(input: MessageDraft) {
+  const current = room()
+  const message: Message = { ...input, id: uid("m"), seq: nextSeq(), createdAt: Date.now() }
+  dbPutMessage(current.id, message)
+  cacheMessage(current.state, message)
   return message
+}
+
+function recordInboxReads(project: string, agent: Agent, page: Message[], forYou: Message[]) {
+  const updates = new Map<Message, Message>()
+  for (const message of page) {
+    const call = message.calls?.find((item) => item.id === agent.id)
+    if (!call && !forYou.includes(message)) continue
+    const read = message.inboxReadBy?.includes(agent.id)
+    if (read && call?.state !== "held") continue
+    const updated = { ...message }
+    if (!read) updated.inboxReadBy = [...(message.inboxReadBy ?? []), agent.id]
+    if (call?.state === "held") {
+      const note = agent.pullOnly ? "已通过 MCP 取走" : "它守着房间，自己取走了"
+      const picked: Call = { id: call.id, name: call.name, state: "picked", at: agent.lastSeenAt, note }
+      updated.calls = message.calls?.map((item) => item === call ? picked : item)
+    }
+    updates.set(message, updated)
+  }
+  if (!updates.size) return
+  inTransaction(() => {
+    for (const updated of updates.values()) dbPutMessage(project, updated)
+  })
+  for (const [message, updated] of updates) Object.assign(message, updated)
 }
 
 export function inbox(input: unknown) {
@@ -3007,27 +3050,22 @@ export function inbox(input: unknown) {
   }
   const current = room()
   const firstHotSeq = current.state.messages[0]?.seq
-  const pending =
-    firstHotSeq !== undefined && after < firstHotSeq - 1
-      ? dbLoadMessagesAfter(current.id, after, 101)
-      : current.state.messages.filter((message) => message.seq > after && !message.recalled)
-  const fresh = pending.slice(0, 100)
+  const fromDb = firstHotSeq !== undefined && after < firstHotSeq - 1
+  const pending = fromDb
+    ? dbLoadMessagesAfter(current.id, after, 101)
+    : current.state.messages.filter((message) => message.seq > after && !message.recalled)
+  // A history page can overlap the hot window. Keep one object for both the
+  // receipt written to SQLite and the next snapshot or call-state update.
+  const page = pending.slice(0, 100)
+  const fresh = fromDb ? page.map((m) => current.state.messages.find((hot) => hot.id === m.id) ?? m) : page
+  const forYou = fresh.filter((message) => isForAgent(message, agent.id, current.state.messages))
   const cursor = fresh.at(-1)?.seq ?? after
   agent.lastSeenAt = Date.now()
   agent.seenSeq = Math.max(agent.seenSeq ?? 0, cursor)
-  const heldIds = current.state.messages
-    .filter((message) => message.seq <= agent.seenSeq! && message.calls?.some((call) => call.id === agent.id && call.state === "held"))
-    .map((message) => message.id)
-  if (heldIds.length) {
-    markCalls(heldIds, agent.id, "picked", {
-      from: ["held"],
-      note: agent.pullOnly ? "已通过 MCP 取走" : "它守着房间，自己取走了",
-    })
-  }
+  recordInboxReads(current.id, agent, fresh, forYou)
   bumpRev()
   commit()
   const view = snapshot()
-  const forYou = fresh.filter((message) => isForAgent(message, agent.id, view.messages))
   return {
     you: present(agent),
     needsSession: !agent.demo && !agent.pullOnly && !(agent.agentName && agent.session),
@@ -3046,12 +3084,19 @@ export function inbox(input: unknown) {
 // out; lines aimed at the seat are starred so they stand out in a long batch.
 export function catchUp(id: string, limit: number, omitIds?: ReadonlySet<string>) {
   const agent = findAgent(id)
-  if (!agent) return { text: "", skipped: 0 }
+  if (!agent) return { text: "", skipped: 0, replayIds: [] as string[] }
   const current = room()
   const { messages, seq } = current.state
   const seen = agent.seenSeq ?? 0
+  // Earlier attempts can have advanced the prompt cursor without delivering
+  // their calls. Retry only outstanding calls in the normal hot window.
+  const missed = messages.filter((message) => {
+    const call = message.calls?.find((item) => item.id === id)
+    return !message.recalled && call && isOwedCall(message, call, agent)
+  })
+  const missedIds = new Set(missed.map((message) => message.id))
   const firstHotSeq = messages[0]?.seq
-  const unseen = (
+  const newer = (
     firstHotSeq !== undefined && seen < firstHotSeq - 1
       ? [
           ...dbLoadTalkAfter(current.id, seen).filter((message) => message.authorId !== id),
@@ -3064,7 +3109,8 @@ export function catchUp(id: string, limit: number, omitIds?: ReadonlySet<string>
             message.authorId !== id &&
             !message.recalled,
         )
-  ).filter((message) => !omitIds?.has(message.id))
+  )
+  const unseen = [...missed.filter((message) => message.seq <= seen), ...newer].filter((message) => !omitIds?.has(message.id))
   const lines: string[] = []
   let size = 0
   let index = unseen.length - 1
@@ -3078,7 +3124,8 @@ export function catchUp(id: string, limit: number, omitIds?: ReadonlySet<string>
   agent.seenSeq = seq
   commit()
   const skipped = index + 1
-  return { text: lines.join("\n\n"), skipped, summary: skipped > 0 ? current.state.summary : undefined }
+  const replayIds = unseen.slice(skipped).filter((message) => missedIds.has(message.id)).map((message) => message.id)
+  return { text: lines.join("\n\n"), skipped, replayIds, summary: skipped > 0 ? current.state.summary : undefined }
 }
 
 // What a summary writer works from: the last summary and the talk after it.
@@ -3196,13 +3243,48 @@ export function actOnTaskAs(
   return actOnTask(withActor(actor, input))
 }
 
+function taskDraft(taskId: string) {
+  const task = findTaskById(taskId)
+  if (!task) throw new ApiError(404, "没有这条任务")
+  return structuredClone(task)
+}
+
+// Task, any accompanying message, and the room cursor describe one change.
+// Publish to the hot room and its subscribers only after SQLite commits all three.
+function saveTaskChange(task: Task, { rev, seq, relayClosed }: Pick<State, "rev" | "seq" | "relayClosed">, message?: Message) {
+  const { id, state } = room()
+  inTransaction(() => {
+    if (message) dbPutMessage(id, message)
+    dbPutTask(id, task)
+    dbSaveRoomHeader(id, { ...state, rev, seq, relayClosed })
+  })
+  const index = state.tasks.findIndex((item) => item.id === task.id)
+  if (index < 0) state.tasks.push(task)
+  else state.tasks[index] = task
+  if (message) cacheMessage(state, message)
+  state.seq = seq
+  state.rev = rev
+  state.relayClosed = relayClosed
+  emit()
+}
+
+function commitTask(task: Task, draft: MessageDraft): Message
+function commitTask(task: Task): void
+function commitTask(task: Task, draft?: MessageDraft) {
+  const { state } = room()
+  const seq = state.seq + 1
+  const relayClosed = draft?.authorId === "human" ? undefined : state.relayClosed
+  const message = draft && { ...draft, id: uid("m"), seq, createdAt: Date.now() }
+  task.seq = seq
+  saveTaskChange(task, { seq, rev: state.rev + 1, relayClosed }, message)
+  return message
+}
+
 // The front desk passing a to-do on the user's behalf, and the user taking
 // that back (lib/deputy.ts checks the gates; this only writes). Both are said
 // in the room by the room itself, calling no one.
 export function deputyPass(taskId: string, deputy: TaskDeputy) {
-  const current = room()
-  const task = current.state.tasks.find((item) => item.id === taskId)
-  if (!task) throw new ApiError(404, "没有这条任务")
+  const task = taskDraft(taskId)
   const now = Date.now()
   const note = `前台代签：${deputy.why}`
   task.review = { state: "passed", at: now, by: "前台", deputy }
@@ -3211,7 +3293,8 @@ export function deputyPass(taskId: string, deputy: TaskDeputy) {
   }
   task.status = "done"
   task.history.push({ at: now, actor: deputy.seatName, action: "代签通过", note: deputy.why })
-  const message = appendMessage({
+  task.updatedAt = now
+  const message = commitTask(task, {
     kind: "system",
     authorId: "room",
     authorName: "并坐",
@@ -3222,17 +3305,11 @@ export function deputyPass(taskId: string, deputy: TaskDeputy) {
     taskId: task.id,
     verdict: { taskId: task.id, state: "passed", ownerId: task.ownerId ?? undefined, deputy: true },
   })
-  task.updatedAt = now
-  task.seq = message.seq
-  dbPutTask(current.id, task)
-  commit()
   return { task, message }
 }
 
 export function deputyReopen(taskId: string) {
-  const current = room()
-  const task = current.state.tasks.find((item) => item.id === taskId)
-  if (!task) throw new ApiError(404, "没有这条任务")
+  const task = taskDraft(taskId)
   const hasDeputy = Boolean(task.review?.deputy)
   const hasIssue = Boolean(task.review?.issue)
   if (task.review?.state !== "passed" || (!hasDeputy && !hasIssue)) {
@@ -3269,7 +3346,8 @@ export function deputyReopen(taskId: string) {
       ? `撤回前台代签：${was.deputy?.why ?? ""}`
       : `撤回带着问题收下：${was.issue?.summary ?? ""}`,
   })
-  const message = appendMessage({
+  task.updatedAt = now
+  const message = commitTask(task, {
     kind: "system",
     authorId: "room",
     authorName: "并坐",
@@ -3290,10 +3368,6 @@ export function deputyReopen(taskId: string) {
       ...(hasDeputy ? { deputy: true as const } : {}),
     },
   })
-  task.updatedAt = now
-  task.seq = message.seq
-  dbPutTask(current.id, task)
-  commit()
   return { task, message }
 }
 
@@ -3327,7 +3401,7 @@ function requirePlain(actor: Actor, what: "标题" | "步骤" | "验收说明", 
   if (fault) throw new ApiError(400, plainRefusal(what, fault))
 }
 
-export function createTask(input: unknown, options: { plain?: boolean } = {}) {
+function newTask(input: unknown, options: { plain?: boolean }): Task {
   const body = asRecord(input)
   const actor = actorFrom(body)
   const title = asString(body.title)
@@ -3347,9 +3421,9 @@ export function createTask(input: unknown, options: { plain?: boolean } = {}) {
     requirePlain(actor, "标题", title)
     for (const step of steps) requirePlain(actor, "步骤", step.text)
   }
-  const task: Task = {
+  return {
     id: uid("t"),
-    seq: nextSeq(),
+    seq: room().state.seq + 1,
     title: clip(title, 80),
     detail,
     status,
@@ -3368,10 +3442,11 @@ export function createTask(input: unknown, options: { plain?: boolean } = {}) {
       },
     ],
   }
-  const current = room()
-  current.state.tasks.push(task)
-  dbPutTask(current.id, task)
-  commit()
+}
+
+export function createTask(input: unknown, options: { plain?: boolean } = {}) {
+  const task = newTask(input, options)
+  commitTask(task)
   return { task }
 }
 
@@ -3381,8 +3456,7 @@ export function actOnTask(input: unknown) {
   const taskId = asString(body.taskId)
   if (!taskId) throw new ApiError(400, "缺少任务 id")
   const current = room()
-  const task = current.state.tasks.find((item) => item.id === taskId)
-  if (!task) throw new ApiError(404, "没有这条任务")
+  const task = taskDraft(taskId)
   const action = asString(body.action)
   const note = clip(asString(body.note) ?? "", 500)
   const now = Date.now()
@@ -3394,7 +3468,7 @@ export function actOnTask(input: unknown) {
   // as a new task. The original is not touched.
   if (action === "fork") {
     const owner = task.ownerId ? findAgent(task.ownerId) : undefined
-    const { task: copy } = createTask({
+    const copy = newTask({
       ...body,
       title: task.title,
       detail: task.detail,
@@ -3403,8 +3477,7 @@ export function actOnTask(input: unknown) {
     }, { plain: false })
     copy.forkedFrom = { id: task.id, title: task.title }
     copy.history[0].note = `复制自「${task.title}」（${task.id}）${copy.history[0].note ? `，${copy.history[0].note}` : ""}`
-    dbPutTask(current.id, copy)
-    commit()
+    commitTask(copy)
     return { task: copy }
   }
   // A finished task is a record: nothing on it changes (steps, owner, review,
@@ -3466,8 +3539,8 @@ export function actOnTask(input: unknown) {
       note: sheet || `交给 ${to.name}`,
     })
     const fromAgent = actor.type === "agent" ? findAgent(actor.id) : undefined
-    if (actor.type === "human") room().state.relayClosed = undefined
-    const message = appendMessage({
+    task.updatedAt = now
+    const message = commitTask(task, {
       kind: "handoff",
       authorId: actor.id,
       authorName: actor.name,
@@ -3485,10 +3558,6 @@ export function actOnTask(input: unknown) {
         taskTitle: task.title,
       },
     })
-    task.updatedAt = now
-    task.seq = message.seq
-    dbPutTask(current.id, task)
-    commit()
     runtime().bus.emit("message", message)
     return { task, message }
   } else if (action === "review") {
@@ -3538,9 +3607,7 @@ export function actOnTask(input: unknown) {
     task.check = prepared.configured ? prepared.check : { state: "skipped", note: "这个项目没开检查", at: checkAt }
     wanted = prepared.wanted
     task.updatedAt = now
-    task.seq = nextSeq()
-    dbPutTask(current.id, task)
-    commit()
+    commitTask(task)
     if (wanted) runtime().bus.emit("check", wanted)
     const latest = current.state.tasks.find((item) => item.id === task.id) ?? task
     const isQueued = latest.check?.state === "queued" || latest.check?.state === "running"
@@ -3566,9 +3633,9 @@ export function actOnTask(input: unknown) {
     task.history.push({ at: now, actor: actor.name, action: pass ? "验收通过" : "打回", note: historyNote })
     // Said in the room as the user. Sending it back calls the owner, who wakes
     // and works from the reason; passing it calls nobody.
-    room().state.relayClosed = undefined
     const owner = task.ownerId ? findAgent(task.ownerId) : undefined
-    const message = appendMessage({
+    task.updatedAt = now
+    const message = commitTask(task, {
       kind: "chat",
       authorId: actor.id,
       authorName: actor.name,
@@ -3581,10 +3648,6 @@ export function actOnTask(input: unknown) {
       taskId: task.id,
       verdict: { taskId: task.id, state: pass ? "passed" : "rejected", ownerId: task.ownerId ?? undefined },
     })
-    task.updatedAt = now
-    task.seq = message.seq
-    dbPutTask(current.id, task)
-    commit()
     runtime().bus.emit("message", message)
     return { task, message }
   } else if (action === "step") {
@@ -3624,9 +3687,7 @@ export function actOnTask(input: unknown) {
   }
 
   task.updatedAt = now
-  task.seq = nextSeq()
-  dbPutTask(current.id, task)
-  commit()
+  commitTask(task)
   if (wanted) runtime().bus.emit("check", wanted)
   if (!wasWaitingReview && awaitingReview(task)) {
     const pid = current.id
@@ -3760,11 +3821,8 @@ export function runBatchCheck(projectRef?: string): { queued: number; skipped: {
         // skipped or waited too long keeps what the check before said, so it
         // still lands with the user and is not passed for them.
         const carried = task.check?.prev ? { prev: task.check.prev, round: task.check.round } : null
-        task.check = carried && prepared.check ? { ...prepared.check, ...carried } : prepared.check
-        task.updatedAt = now
-        task.seq = nextSeq()
-        dbPutTask(current.id, task)
-        commit()
+        const check = carried && prepared.check ? { ...prepared.check, ...carried } : prepared.check
+        commitTask({ ...task, check, updatedAt: now })
         if (prepared.wanted) {
           runtime().bus.emit("check", prepared.wanted)
         }
@@ -3933,10 +3991,11 @@ export function debugClearSummary() {
 
 export function resetRoom() {
   const current = room()
-  dbResetProjectRoom(current.id)
-  current.state = emptyState()
+  const state = { ...emptyState(), rev: current.state.rev + 1 }
+  dbResetProjectRoom(current.id, state.rev)
+  current.state = state
   standbyOf().clear()
-  commit()
+  emit()
   return snapshot()
 }
 

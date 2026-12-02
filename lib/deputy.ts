@@ -4,14 +4,13 @@ import {
   autoAcceptSince,
   deputyPass,
   deputyReopen,
+  findTaskById,
   inProject,
-  listProjects,
-  queryRecentIssueTasks,
+  passedTasksSince,
   requireFrontSeat,
   resolveProjectInfo,
   runBatchCheck,
   setAutoAcceptSince,
-  snapshot,
   userName,
 } from "@/lib/store"
 import type { Task } from "@/lib/types"
@@ -57,22 +56,16 @@ export type IssuePass = {
 // Deputy passes still standing (reopened ones drop out), newest first.
 export function deputyPasses(since = 0): Pass[] {
   const out: Pass[] = []
-  for (const project of listProjects()) {
-    if (project.front) continue
-    inProject(project.id, () => {
-      for (const task of snapshot().tasks) {
-        const review = task.review
-        if (review?.state !== "passed" || !review.deputy || review.at < since) continue
-        out.push({
-          project: project.id,
-          projectName: project.name,
-          taskId: task.id,
-          title: task.title,
-          at: review.at,
-          why: review.deputy.why,
-          checkName: review.deputy.checkName,
-        })
-      }
+  for (const { project, task, review } of passedTasksSince(since)) {
+    if (!review.deputy) continue
+    out.push({
+      project: project.id,
+      projectName: project.name,
+      taskId: task.id,
+      title: task.title,
+      at: review.at,
+      why: review.deputy.why,
+      checkName: review.deputy.checkName,
     })
   }
   return out.sort((a, b) => b.at - a.at)
@@ -82,24 +75,18 @@ export function deputyPasses(since = 0): Pass[] {
 // or hadn't run (reopened ones drop out), newest first.
 export function deputyIssues(since = Date.now() - ISSUE_WINDOW_MS): IssuePass[] {
   const out: IssuePass[] = []
-  for (const project of listProjects()) {
-    if (project.front) continue
-    inProject(project.id, () => {
-      for (const task of queryRecentIssueTasks(since)) {
-        const review = task.review!
-        const issue = review.issue!
-        out.push({
-          project: project.id,
-          projectName: project.name,
-          taskId: task.id,
-          title: task.title,
-          at: review.at,
-          ownerName: task.ownerName ?? undefined,
-          why: issue.summary,
-          checkState: issue.state,
-          checkName: issue.checkName,
-        })
-      }
+  for (const { project, task, review } of passedTasksSince(since)) {
+    if (!review.issue) continue
+    out.push({
+      project: project.id,
+      projectName: project.name,
+      taskId: task.id,
+      title: task.title,
+      at: review.at,
+      ownerName: task.ownerName ?? undefined,
+      why: review.issue.summary,
+      checkState: review.issue.state,
+      checkName: review.issue.checkName,
     })
   }
   return out.sort((a, b) => b.at - a.at)
@@ -133,7 +120,7 @@ export function setAutoAccept(input: unknown) {
 // A check just came back (lib/summon.ts): pass the to-do if every gate holds.
 // Called in the to-do's project. Quietly does nothing otherwise.
 export function autoAcceptChecked(taskId: string) {
-  const task = snapshot().tasks.find((item) => item.id === taskId)
+  const task = findTaskById(taskId)
   if (!task || !awaitingReview(task) || gateRefusal(task)) return null
   if (signLane(task).lane !== "batch") return null
   const check = task.check
@@ -152,7 +139,7 @@ export function acceptDeputy(input: unknown) {
   if (!taskId) throw new ApiError(400, "要填 taskId")
   const why = asString(body.why)?.trim()
   return inProject(info.id, () => {
-    const task = snapshot().tasks.find((item) => item.id === taskId)
+    const task = findTaskById(taskId)
     if (!task) throw new ApiError(404, `「${info.name}」里没有待办 ${taskId}`)
     if (!awaitingReview(task)) throw new ApiError(409, `${task.id} 现在不在等验收`)
     const lane = signLane(task)

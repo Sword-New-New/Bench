@@ -1,7 +1,7 @@
 import { adapterFor, installed } from "@/lib/adapters"
 import { dbGetMeta, dbSetMeta } from "@/lib/db"
 import { isLaneIdle, registerSeatUserStopped } from "@/lib/lane-state"
-import { registerContinueWoken, settledCallSeq } from "@/lib/owes"
+import { isOwedCall, registerContinueWoken } from "@/lib/owes"
 import { noteSeatStalled } from "@/lib/patrol"
 import { isKindQuotaBlocked } from "@/lib/quota"
 import { awaitingReview, reviewAsked } from "@/lib/review"
@@ -54,7 +54,7 @@ type PersistedState = {
 
 // Bumped when the sweep's rules change: the running timer's closure keeps the
 // code it was made with, so a hot reload alone would leave the old rules on.
-const SWEEP_VERSION = 3
+const SWEEP_VERSION = 4
 
 type ContinueRuntime = {
   bootAt: number
@@ -292,15 +292,12 @@ export function sweepContinue(now = Date.now()): { woken: string[]; reported: st
           }
 
           const raw = agentState(seat.id)
-          const wokeAt = raw?.wokeAt ?? 0
-          const clearedSeq = settledCallSeq(seat.id, raw?.seenSeq, snap.messages)
           const owed = sortOwedTasks(tasksOwedBy(seat.id))
           const nonRoomCallIds: string[] = []
           for (const msg of snap.messages) {
             if (msg.recalled || msg.authorId === "room") continue
             const call = msg.calls?.find((c) => c.id === seat.id)
-            if (!call || (call.state !== "failed" && call.state !== "cut")) continue
-            if (call.at <= wokeAt || msg.seq <= clearedSeq) continue
+            if (!call || !isOwedCall(msg, call, raw)) continue
             nonRoomCallIds.push(msg.id)
           }
 

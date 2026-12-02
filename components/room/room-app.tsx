@@ -1,6 +1,6 @@
 "use client"
 
-import { type ComponentProps, startTransition, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { BellRing, FolderOpen, Gauge, GitBranch, ListTodo, MessageSquare, Monitor, Moon, PanelLeftClose, PanelLeftOpen, Plug, Settings, SlidersHorizontal, Smartphone, Sparkles, Sun, TerminalSquare, Type, UserRound, Users } from "lucide-react"
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
@@ -10,7 +10,9 @@ import { NameField } from "@/components/room/name-field"
 import { Composer } from "@/components/room/composer"
 import { WorkflowsDialog } from "@/components/room/workflows-dialog"
 import { WorkflowWorkspace } from "@/components/room/workflow-workspace"
-import { draft, useDraft } from "@/components/room/draft"
+import { attachFile, createDraft, postDraft, type Draft, type ProjectDraft } from "@/components/room/draft"
+import { ProjectContext } from "@/components/room/project-context"
+import { useRoomFeed } from "@/components/room/room-feed"
 import { Ambient, FLOW_EVENT, flowOn, setFlow } from "@/components/room/ambient"
 import { FONT_SIZES, setFontSize, useFontSize, type FontSizeId } from "@/components/room/font-size"
 import { ProjectNotices } from "@/components/room/project-notices"
@@ -23,7 +25,7 @@ import { PermitBar } from "@/components/room/permits"
 import { clearSummarySnooze, SUMMARY_DONE_DEMO, SummaryCard, SummaryNudge } from "@/components/room/summary"
 import { DEBUG_MENU, DebugMenu, NO_DEBUG, withDebug, type DebugView } from "@/components/room/debug-menu"
 import { TasksPanel } from "@/components/room/tasks-panel"
-import { EDIT_EVENT, LIVE_DEMO, Thread } from "@/components/room/thread"
+import { LIVE_DEMO, Thread } from "@/components/room/thread"
 import { Tour, TOUR_JOIN, TOUR_START } from "@/components/room/tour"
 import { SPEED_OPEN, SpeedPanel } from "@/components/room/speed-panel"
 import { TerminalDialog } from "@/components/room/terminal-dialog"
@@ -40,8 +42,7 @@ import { SpawnDialog, type SpawnPreset } from "@/components/room/spawn-dialog"
 import { deskSeat, FRONT_ROLE, FRONT_SEAT, FrontBar, FrontButton, rememberBack, useBack } from "@/components/room/front"
 import { useSeen } from "@/components/room/project-rail"
 import { SeatProfileDialog } from "@/components/room/seat-profile-dialog"
-import { type Pending } from "@/components/room/attachments"
-import { api, human, inOpenProject, setOpenProject, storedHumanKey, type AdapterInfo } from "@/components/room/api"
+import { api, storedHumanKey, type AdapterInfo } from "@/components/room/api"
 import { ModelDialog } from "@/components/room/model-field"
 import { ProjectDialog, ProjectMenu, ProjectPlace } from "@/components/room/project-menu"
 import { LEFT_TIER, LeftPane } from "@/components/room/left-pane"
@@ -84,7 +85,7 @@ import {
   isPendingInterrupted,
   type WaitingOverview,
 } from "@/lib/waiting-shared"
-import type { Message, Project, ProjectInfo, PublicAgent, RoomSnapshot, Task } from "@/lib/types"
+import type { Project, ProjectInfo, PublicAgent, Task } from "@/lib/types"
 
 type TabId = "chat" | "people" | "tasks"
 type SimpleTabId = "people" | "chat" | "waiting"
@@ -218,9 +219,6 @@ function rememberProject(id: string) {
   window.history.replaceState(null, "", url)
 }
 
-// How long a snapshot fetched ahead of a switch stays good to use.
-const AHEAD_FOR = 4000
-
 function onFlowChange(listener: () => void) {
   window.addEventListener(FLOW_EVENT, listener)
   return () => window.removeEventListener(FLOW_EVENT, listener)
@@ -228,14 +226,25 @@ function onFlowChange(listener: () => void) {
 
 export function RoomApp() {
   const [projects, setProjects] = useState<Project[] | null>(null)
-  const [projectId, setProjectId] = useState<string | null>(null)
+  const { actual, projectId, live, error, open, prefetch, syncSelection, refresh } = useRoomFeed()
   const [projectDialog, setProjectDialog] = useState<{ editing: ProjectInfo | null } | null>(null)
-  const [actual, setRoom] = useState<RoomSnapshot | null>(null)
+  const [drafts] = useState(() => new Map<string, ProjectDraft>())
+  const draft = useMemo(() => {
+    if (!projectId) return null
+    let found = drafts.get(projectId)
+    if (!found) {
+      found = createDraft(projectId)
+      drafts.set(projectId, found)
+    }
+    return found
+  }, [drafts, projectId])
+  useEffect(() => () => {
+    for (const item of drafts.values()) item.clear()
+    drafts.clear()
+  }, [drafts])
   const [debug, setDebug] = useState<DebugView>(NO_DEBUG)
   // What the page shows: the room, with any debug-menu overrides on top.
   const room = useMemo(() => actual && withDebug(actual, debug), [actual, debug])
-  const [error, setError] = useState<string | null>(null)
-  const [live, setLive] = useState(false)
   const [tab, setTab] = useState<TabId>("chat")
   const [simpleTab, setSimpleTab] = useState<SimpleTabId>("chat")
   const [mainMode, setMainMode] = useState<"chat" | "workflows">("chat")
@@ -251,22 +260,7 @@ export function RoomApp() {
   const layer = useSyncExternalStore(onLayerChange, layerSaved, (): UiLayer => "simple")
   const simple = layer === "simple"
   const leftOpen = useSyncExternalStore(onLeftOpenChange, leftOpenSaved, () => true)
-  // The composer's text lives in its own store (draft.ts, draft.set below),
-  // so typing doesn't redraw the room.
-  // 「重新编辑」 on a recalled message puts its words back in the composer.
-  useEffect(() => {
-    const edit = (event: Event) => {
-      const text = (event as CustomEvent<string>).detail
-      if (typeof text === "string") draft.set(text)
-    }
-    window.addEventListener(EDIT_EVENT, edit)
-    return () => window.removeEventListener(EDIT_EVENT, edit)
-  }, [])
-  const [reply, setReply] = useState<Message | null>(null)
   const [workflowsOpen, setWorkflowsOpen] = useState(false)
-  const [workflowPick, setWorkflowPick] = useState<{ projectId: string; id: string } | null>(null)
-  const selectedWorkflow = workflowPick?.projectId === room?.project.id
-    ? room?.workflows?.find((item) => item.id === workflowPick?.id) ?? null : null
   const [focusId, setFocusId] = useState<string | null>(null)
   const [joinOpen, setJoinOpen] = useState(false)
   const [firstDone, setFirstDone] = useState(false)
@@ -304,7 +298,6 @@ export function RoomApp() {
   const [busy, setBusy] = useState(false)
   const [leaving, setLeaving] = useState<PublicAgent | null>(null)
   const [renaming, setRenaming] = useState<PublicAgent | null>(null)
-  const [files, setFiles] = useState<Pending[]>([])
   const [newName, setNewName] = useState("")
   const [handoff, setHandoff] = useState<{ task: Task; agent: PublicAgent } | null>(null)
   const [note, setNote] = useState("")
@@ -313,7 +306,6 @@ export function RoomApp() {
   const { theme, setTheme } = useTheme()
   const fontSize = useFontSize()
   const composerRef = useRef<HTMLTextAreaElement>(null)
-  const pullRef = useRef<() => void>(() => {})
 
   // The list as it last came, to tell a poll that brought nothing new.
   const projectsText = useRef("")
@@ -325,7 +317,7 @@ export function RoomApp() {
         projectsText.current = text
         setProjects(data.projects)
       }
-      setProjectId((current) => {
+      syncSelection((current) => {
         const ids = data.projects.map((item) => item.id)
         if (current && ids.includes(current)) return current
         const wanted = current ? null : projectWanted()
@@ -337,7 +329,7 @@ export function RoomApp() {
       })
       return data.projects
     })
-  }, [])
+  }, [syncSelection])
 
   // The list (with who is online in each) is small; a poll keeps it current.
   useEffect(() => {
@@ -349,59 +341,17 @@ export function RoomApp() {
     }
   }, [loadProjects])
 
-  // Switching projects keeps the old room on screen until the new one's
-  // snapshot arrives, then swaps both in one transition: the bench and the
-  // roster change in the same commit, so the seats fly between them
-  // (components/room/project-rail.tsx).
-  // The project id changes only together with its snapshot: changing it on
-  // the click re-drew the whole old room once before the fetch even started
-  // (200–400ms in dev). The rail asks for the snapshot ahead while the
-  // pointer is on a project (`prefetch`).
-  const ahead = useRef(new Map<string, { at: number; snapshot: Promise<RoomSnapshot> }>())
-  const prefetch = useCallback((id: string) => {
-    const kept = ahead.current.get(id)
-    if (kept && Date.now() - kept.at < AHEAD_FOR) return kept.snapshot
-    const snapshot = fetch(`/api/v1/room?project=${encodeURIComponent(id)}`, { cache: "no-store", headers: human() }).then(
-      (res) => (res.ok ? (res.json() as Promise<RoomSnapshot>) : Promise.reject(new Error(String(res.status)))),
-    )
-    ahead.current.set(id, { at: Date.now(), snapshot })
-    snapshot.catch(() => ahead.current.delete(id))
-    return snapshot
-  }, [])
-  const openedId = useRef<string | null>(null)
-  useEffect(() => {
-    openedId.current = projectId
-  }, [projectId])
-  const wanted = useRef<string | null>(null)
-  // `then`: more to change in the same transition (left-pane.tsx: the left
-  // column walks into the room as it arrives).
-  const openProject = useCallback(
-    (id: string, then?: () => void) => {
-      wanted.current = id
-      if (id === openedId.current) {
-        then?.()
-        return
-      }
-      const go = (snapshot: RoomSnapshot | null) => {
-        // Only the last project picked.
-        if (wanted.current !== id || id === openedId.current) return
-        ahead.current.delete(id)
+  const [linkedTask, setLinkedTask] = useState<{ project: string; id: string } | null>(null)
+  const openProject = useCallback((id: string, then?: () => void) => {
+    open(id, () => {
+      setLinkedTask(null)
+      if (id !== projectId) {
         setFocusId(null)
-        setReply(null)
         setSimpleTab("chat")
-        setOpenProject(id)
-        draft.set("")
-        startTransition(() => {
-          then?.()
-          setProjectId(id)
-          // Without it (the fetch failed) the room's own pull takes over.
-          if (snapshot?.project.id === id) setRoom(snapshot)
-        })
       }
-      prefetch(id).then(go, () => go(null))
-    },
-    [prefetch],
-  )
+      then?.()
+    })
+  }, [open, projectId])
 
   // A click on a notification walks into that project's room.
   useProjectNotices(projects, projectId, (id) => {
@@ -443,25 +393,6 @@ export function RoomApp() {
       .catch((error: unknown) => toast.error(error instanceof Error ? error.message : "前台没开出来"))
   }, [loadProjects, walkInto])
 
-  // The project whose room is on screen (committed). Until the new project's
-  // room is, every snapshot of it goes in as a transition: the first one often
-  // arrives twice (the pull and the stream), and a plain update would commit it
-  // without the flight.
-  const shown = useRef<string | null>(null)
-  useEffect(() => {
-    shown.current = room?.project.id ?? null
-  }, [room])
-  const apply = useCallback(
-    (next: RoomSnapshot) => {
-      if (next.project.id !== projectId) return
-      const update = () =>
-        setRoom((current) => (current && current.project.id === next.project.id && next.rev < current.rev ? current : next))
-      if (shown.current && shown.current !== next.project.id) startTransition(update)
-      else update()
-    },
-    [projectId],
-  )
-
   // The desk's room is on screen (so new sessions go into it): ask who sits
   // there, if it was just opened and nobody does yet. Remember the last
   // project that isn't the desk, for 「回到」.
@@ -481,65 +412,8 @@ export function RoomApp() {
   }, [room, staffFront])
 
   useEffect(() => {
-    if (!projectId) return
-    setOpenProject(projectId)
-    rememberProject(projectId)
-    let stopped = false
-    const pull = () => {
-      api<RoomSnapshot>("/api/v1/room")
-        .then((data) => {
-          if (stopped) return
-          apply(data)
-          setLive(true)
-          setError(null)
-        })
-        .catch((err: unknown) => {
-          if (stopped) return
-          setLive(false)
-          setError(err instanceof Error ? err.message : "房间没有打开")
-        })
-    }
-    pullRef.current = pull
-    // Opened from the rail, the snapshot is already on screen.
-    if (shown.current !== projectId) pull()
-    let streaming = false
-    // The stream is the main feed; polling only covers the gaps while it reconnects.
-    const poll = setInterval(() => {
-      if (!streaming) pull()
-    }, 4000)
-    const source = new EventSource(inOpenProject("/api/v1/stream"))
-    source.onopen = () => {
-      streaming = true
-    }
-    // The stream repeats the room every few seconds so a seat that went quiet
-    // shows as offline; when nothing differs there is nothing to parse or draw.
-    let lastText = ""
-    source.onmessage = (event) => {
-      if (event.data === lastText) {
-        streaming = true
-        setLive(true)
-        return
-      }
-      lastText = event.data
-      try {
-        apply(JSON.parse(event.data) as RoomSnapshot)
-        streaming = true
-        setLive(true)
-        setError(null)
-      } catch {
-        setLive(false)
-      }
-    }
-    source.onerror = () => {
-      streaming = false
-      setLive(false)
-    }
-    return () => {
-      stopped = true
-      clearInterval(poll)
-      source.close()
-    }
-  }, [apply, projectId])
+    if (projectId) rememberProject(projectId)
+  }, [projectId])
 
   const loadAdapters = useCallback(() => {
     api<{ agents: AdapterInfo[] }>("/api/v1/adapters")
@@ -605,7 +479,7 @@ export function RoomApp() {
     let live = true
     Promise.all(
       [...missing].map((id) =>
-        api<{ task?: Task }>(`/api/v1/tasks/${encodeURIComponent(id)}`)
+        api<{ task?: Task }>(`/api/v1/tasks/${encodeURIComponent(id)}`, { project: pid })
           .then((res) => res.task ?? null)
           .catch(() => null),
       ),
@@ -707,64 +581,51 @@ export function RoomApp() {
 
   // A slash command from the input (lib/commands.ts): to each seat @'d in it,
   // through the seat actions; nothing is said in the room.
-  function sendWorkflow(input: { id?: string; command?: string; text: string; targets?: string[] }) {
+  function sendWorkflow(draft: ProjectDraft, submitted: Draft, input: { id?: string; command?: string; text: string; targets?: string[] }) {
     if (!input.text) return void toast.error("先写上要做什么")
-    void run(async () => {
-      await api("/api/v1/workflows", {
-        method: "POST",
-        body: JSON.stringify({ as: "human", action: "run", ...input, replyTo: reply?.id,
-          attachments: files.map(({ kind, name, path }) => ({ kind, name, path })),
-        }),
-      })
-      for (const item of files) if (item.preview) URL.revokeObjectURL(item.preview)
-      setFiles([])
-      draft.set("")
-      setReply(null)
-    })
+    return postDraft(draft, submitted, input)
   }
 
-  function sendSlash({ command, targets: named, text }: NonNullable<ReturnType<typeof parseSlash>>) {
+  async function sendSlash(draft: ProjectDraft, submitted: Draft, { command, targets: named, text }: NonNullable<ReturnType<typeof parseSlash>>) {
     if (command.mode === "workflow") {
-      sendWorkflow({ id: command.workflowId, command: command.name, text, targets: named })
-      return
+      return sendWorkflow(draft, submitted, { id: command.workflowId, command: command.name, text, targets: named })
     }
     // At the front desk there is one seat to mean: no @ needed.
     const sole = room?.project.front ? deskSeat(agents)?.name : undefined
     const targets = named.length === 0 && sole ? [sole] : named
     if (targets.length === 0) return void toast.error(`/${command.name} 要发给谁？@ 一个席位`)
     if (command.needsText && !text) return void toast.error(`/${command.name} 后面写上${command.hint}`)
-    void run(async () => {
-      const done: string[] = []
-      // To everyone: the seats it doesn't apply to (not running, no /goal) are passed over quietly.
-      const everyone = targets.includes("所有人")
-      const names = everyone ? agents.map((agent) => agent.name) : targets
-      for (const name of names) {
-        const seat = agents.find((agent) => agent.name === name)
-        if (!seat) continue
-        try {
-          const result = await api<{ dropped?: number; queued?: boolean }>(`/api/v1/agents/${seat.id}`, {
-            method: "POST",
-            body: JSON.stringify({ as: "human", action: command.name, ...(command.name === "goal" ? { text } : {}) }),
-          })
-          done.push(
-            command.name === "stop"
-              ? `${name} 停下了${result.dropped ? `，排队的 ${result.dropped} 条也取消了` : ""}`
-              : command.name === "compact"
-                ? `${name} 开始压缩上下文，好了会在群里说一声`
-                : result.queued
-                  ? `${name} 正在忙，目标排在手上的事后面`
-                  : `${name} 收到目标了`,
-          )
-        } catch (err) {
-          if (!everyone) toast.error(`${name}：${err instanceof Error ? err.message : "没做成"}`)
-        }
+    const done: string[] = []
+    // To everyone: the seats it doesn't apply to (not running, no /goal) are passed over quietly.
+    const everyone = targets.includes("所有人")
+    const names = everyone ? agents.map((agent) => agent.name) : targets
+    for (const name of names) {
+      const seat = agents.find((agent) => agent.name === name)
+      if (!seat) continue
+      try {
+        const result = await api<{ dropped?: number; queued?: boolean }>(`/api/v1/agents/${seat.id}`, {
+          project: draft.project,
+          method: "POST",
+          body: JSON.stringify({ as: "human", action: command.name, ...(command.name === "goal" ? { text } : {}) }),
+        })
+        done.push(
+          command.name === "stop"
+            ? `${name} 停下了${result.dropped ? `，排队的 ${result.dropped} 条也取消了` : ""}`
+            : command.name === "compact"
+              ? `${name} 开始压缩上下文，好了会在群里说一声`
+              : result.queued
+                ? `${name} 正在忙，目标排在手上的事后面`
+                : `${name} 收到目标了`,
+        )
+      } catch (err) {
+        if (!everyone) toast.error(`${name}：${err instanceof Error ? err.message : "没做成"}`)
       }
-      if (everyone && done.length === 0) toast.error(`没有席位能 /${command.name}`)
-      if (done.length) {
-        toast.success(done.join("；"))
-        draft.set("")
-      }
-    })
+    }
+    if (everyone && done.length === 0) toast.error(`没有席位能 /${command.name}`)
+    if (done.length) {
+      toast.success(done.join("；"))
+      draft.sent(submitted, true)
+    }
   }
 
   async function debugCall(body: Record<string, unknown>) {
@@ -776,7 +637,9 @@ export function RoomApp() {
   }
 
   function mention(name: string) {
-    draft.set((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}@${name} `)
+    if (!draft) return
+    const current = draft.get().text
+    draft.setText(`${current}${current && !/\s$/.test(current) ? " " : ""}@${name} `)
     setTab("chat")
     requestAnimationFrame(() => composerRef.current?.focus())
   }
@@ -807,8 +670,9 @@ export function RoomApp() {
         return
       }
       const pid = projectIdRef.current
-      api<{ task?: Task }>(`/api/v1/tasks/${encodeURIComponent(id)}`)
+      api<{ task?: Task }>(`/api/v1/tasks/${encodeURIComponent(id)}`, { project: pid })
         .then((res) => {
+          if (projectIdRef.current !== pid) return
           if (!res.task) {
             toast("这个项目里没有这条待办")
             return
@@ -819,10 +683,10 @@ export function RoomApp() {
             if (cur.some((t) => t.id === fetched.id)) return prev
             return { projectId: pid, list: [...cur, fetched] }
           })
-          requestAnimationFrame(() => openTaskRef.current(id))
+          requestAnimationFrame(() => { if (projectIdRef.current === pid) openTaskRef.current(id) })
         })
         .catch(() => {
-          toast("这个项目里没有这条待办")
+          if (projectIdRef.current === pid) toast("这个项目里没有这条待办")
         })
     }
     window.addEventListener(GOTO_EVENT, onGoto)
@@ -837,11 +701,20 @@ export function RoomApp() {
   useEffect(() => {
     const onOpen = (event: Event) => {
       const { project, task } = (event as CustomEvent<OpenProject>).detail
-      openProjectRef.current(project, task ? () => openTaskRef.current(task) : undefined)
+      openProjectRef.current(project, task ? () => setLinkedTask({ project, id: task }) : undefined)
     }
     window.addEventListener(OPEN_PROJECT_EVENT, onOpen)
     return () => window.removeEventListener(OPEN_PROJECT_EVENT, onOpen)
   }, [])
+
+  useEffect(() => {
+    if (!linkedTask || linkedTask.project !== room?.project.id) return
+    const frame = requestAnimationFrame(() => {
+      openTaskRef.current(linkedTask.id)
+      setLinkedTask(null)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [linkedTask, room?.project.id])
 
   function scrollTaskIntoView(taskId: string, tries = 30) {
     const step = (left: number) => {
@@ -859,10 +732,9 @@ export function RoomApp() {
     const pid = room?.project.id ?? ""
     if (layerSaved() === "simple") setUiLayer("full")
     if (!allTasks.some((t) => t.id === taskId)) {
-      const query = pid ? `?project=${encodeURIComponent(pid)}` : ""
-      api<{ task?: Task }>(`/api/v1/tasks/${encodeURIComponent(taskId)}${query}`)
+      api<{ task?: Task }>(`/api/v1/tasks/${encodeURIComponent(taskId)}`, { project: pid })
         .then((res) => {
-          if (!res.task) return
+          if (projectIdRef.current !== pid || !res.task) return
           const fetched = res.task
           setExtraTasksState((prev) => {
             const cur = prev.projectId === pid ? prev.list : []
@@ -887,7 +759,7 @@ export function RoomApp() {
         <Mark className="size-10" />
         <h1 className="text-2xl font-semibold">房间没有打开</h1>
         <p className="max-w-md text-sm leading-6 text-muted-foreground">{error}</p>
-        <Button type="button" onClick={() => pullRef.current()}>
+        <Button type="button" onClick={() => refresh()}>
           再试一次
         </Button>
       </main>
@@ -967,6 +839,7 @@ export function RoomApp() {
   }
 
   return (
+    <ProjectContext.Provider value={draft}>
     <main className="relative isolate flex h-dvh flex-col">
       <Ambient />
       <ProjectNotices />
@@ -1362,7 +1235,7 @@ export function RoomApp() {
                 agents={agents}
                 onManage={() => setWorkflowsOpen(true)}
                 onOpenRun={setRunId}
-                onChanged={() => pullRef.current()}
+                onChanged={() => refresh(room.project.id)}
                 onAddSeat={() => setSpawn({ kind: "", from: null })}
               />
             ) : (
@@ -1413,7 +1286,7 @@ export function RoomApp() {
               focusName={focusAgent?.name ?? null}
               onClearFocus={() => setFocusId(null)}
               onReply={(message) => {
-                setReply(message)
+                draft?.setReply(message)
                 requestAnimationFrame(() => composerRef.current?.focus())
               }}
               onOpenTask={openTask}
@@ -1431,7 +1304,7 @@ export function RoomApp() {
               }
               onMention={mention}
               onExample={(text) => {
-                draft.set(text)
+                draft?.setText(text)
                 requestAnimationFrame(() => composerRef.current?.focus())
               }}
               front={Boolean(room.project.front)}
@@ -1440,21 +1313,17 @@ export function RoomApp() {
             />
             {/* Over the thread, in the blank to its left; lets the scroll through. */}
             {!simple && view === "chat" && !desk ? <Trajectory agents={agents} messages={visibleMessages} onOpenRun={setRunId} /> : null}
-            <DraftComposer
+            {draft ? <DraftComposer
+              key={draft.project}
+              draft={draft}
               workflows={room.workflows ?? []}
-              workflow={selectedWorkflow}
-              onWorkflow={(item) => setWorkflowPick(item ? { projectId: room.project.id, id: item.id } : null)}
               onManageWorkflows={() => setWorkflowsOpen(true)}
               placeholder={room.project.front ? frontHint(agents) : undefined}
               sole={room.project.front ? deskSeat(agents)?.name : undefined}
               agents={agents}
               speakers={speakers}
-              reply={reply}
               busy={busy}
               inputRef={composerRef}
-              files={files}
-              onFiles={setFiles}
-              onClearReply={() => setReply(null)}
               notice={
                 room ? (
                   <>
@@ -1486,8 +1355,10 @@ export function RoomApp() {
                   </>
                 ) : null
               }
-              onSend={() => {
-                const text = draft.get().trim()
+              onSend={async () => {
+                const submitted = draft.get()
+                const { files } = submitted
+                const text = submitted.text.trim()
                 if ((!text && files.length === 0) || files.some((item) => item.uploading)) return
                 // Nobody at the desk to hear it: pick one first, the words stay in the input.
                 if (room.project.front && !deskSeat(agents)) {
@@ -1501,38 +1372,26 @@ export function RoomApp() {
                   room.workflows,
                 )
                 if (slash) {
-                  sendSlash(slash)
-                  return
+                  return sendSlash(draft, submitted, slash)
                 }
+                const selectedWorkflow = room.workflows?.find((item) => item.id === submitted.workflowId)
                 if (selectedWorkflow) {
-                  sendWorkflow({ id: selectedWorkflow.id, text })
-                  return
+                  return sendWorkflow(draft, submitted, { id: selectedWorkflow.id, text })
                 }
-                const attachments = files.map(({ kind, name, path }) => ({ kind, name, path }))
-                const replyTo = reply?.id
                 // Seats called (@) that are busy get this after what they're doing.
                 // Whole names, the way the room takes them: @Opus2 is not @Opus.
                 const named = new Set(mentionedAgentIds(text, agents))
                 const queued = agents.filter((agent) => agent.runId && named.has(agent.id))
-                void run(async () => {
-                  await api("/api/v1/say", {
-                    method: "POST",
-                    body: JSON.stringify({ as: "human", text, replyTo, attachments }),
+                await postDraft(draft, submitted)
+                if (queued.length > 0) {
+                  const first = queued[0]
+                  toast.message(`${queued.map((agent) => agent.name).join("、")} 正在忙，这条排在它手上的事后面`, {
+                    description: "着急的话单独和它说，会先打断它来回你",
+                    action: { label: "单独说", onClick: () => openProject(draft.project, () => setWhisperId(first.id)) },
                   })
-                  for (const item of files) if (item.preview) URL.revokeObjectURL(item.preview)
-                  setFiles([])
-                  draft.set("")
-                  setReply(null)
-                  if (queued.length > 0) {
-                    const first = queued[0]
-                    toast.message(`${queued.map((agent) => agent.name).join("、")} 正在忙，这条排在它手上的事后面`, {
-                      description: "着急的话单独和它说，会先打断它来回你",
-                      action: { label: "单独说", onClick: () => setWhisperId(first.id) },
-                    })
-                  }
-                })
+                }
               }}
-            />
+            /> : null}
             </>
             )}
           </section>
@@ -1754,7 +1613,7 @@ export function RoomApp() {
       <PushDialog />
       {room ? <WorkflowsDialog key={room.project.id} open={workflowsOpen} onOpenChange={setWorkflowsOpen}
         workflows={room.workflows ?? []} agents={agents}
-        onChanged={() => { void api<RoomSnapshot>("/api/v1/room").then(setRoom).catch((err: unknown) => toast.error(err instanceof Error ? err.message : "刷新失败")) }} /> : null}
+        onChanged={() => refresh(room.project.id)} /> : null}
       <WhisperDialog
         agent={agents.find((agent) => agent.id === whisperId) ?? null}
         onClose={() => setWhisperId(null)}
@@ -1781,13 +1640,15 @@ export function RoomApp() {
         }}
         onReset={() =>
           void run(async () => {
+            if (!draft) return
             await api("/api/v1/reset", {
+              project: draft.project,
               method: "POST",
               body: JSON.stringify({ confirm: "清空" }),
             })
             setJoinOpen(false)
             setFocusId(null)
-            setReply(null)
+            draft.clear()
           }, "这个项目的记录清空了")
         }
       />
@@ -1805,11 +1666,13 @@ export function RoomApp() {
             setJoinOpen(true)
             toast.success(`「${project.name}」建好了，接几个 AI 进来吧`)
           } else {
-            pullRef.current()
+            refresh()
             toast.success("项目设置存好了")
           }
         }}
         onDeleted={(id) => {
+          drafts.get(id)?.clear()
+          drafts.delete(id)
           // Off the bench with a bang, before the list reload drops the card.
           smashProject(projects?.find((item) => item.id === id))
           setProjectDialog(null)
@@ -1836,7 +1699,7 @@ export function RoomApp() {
             onNext={(changed) => {
               setNameOpen(false)
               if (changed) {
-                pullRef.current()
+                refresh()
                 toast.success("名字已修改")
               }
             }}
@@ -1972,6 +1835,7 @@ export function RoomApp() {
         </DialogContent>
       </Dialog>
     </main>
+    </ProjectContext.Provider>
   )
 }
 
@@ -1981,9 +1845,22 @@ function noSubscribe() {
 }
 
 // The composer, fed from the draft store: only it redraws as you type.
-function DraftComposer(props: Omit<ComponentProps<typeof Composer>, "value" | "onChange">) {
-  const value = useDraft()
-  return <Composer {...props} value={value} onChange={draft.set} />
+function DraftComposer({ draft, onSend, ...props }: Omit<ComponentProps<typeof Composer>,
+  "project" | "value" | "onChange" | "reply" | "files" | "onFiles" | "onClearReply" | "onUpload" | "onSend" | "workflow" | "onWorkflow"
+> & { draft: ProjectDraft; onSend: () => Promise<void> }) {
+  const { text, reply, files, sending, workflowId } = useSyncExternalStore(draft.subscribe, draft.get, draft.get)
+  return (
+    <Composer {...props} project={draft.project} value={text} onChange={draft.setText}
+      reply={reply} files={files} onFiles={draft.setFiles} onClearReply={() => draft.setReply(null)}
+      workflow={props.workflows?.find((item) => item.id === workflowId)} onWorkflow={(item) => draft.setWorkflow(item?.id ?? null)}
+      onUpload={(file) => attachFile(draft, file)}
+      busy={props.busy || sending}
+      onSend={() => {
+        if (props.busy) return
+        void draft.submit(onSend).catch((err: unknown) => toast.error(err instanceof Error ? err.message : "没发出去"))
+      }}
+    />
+  )
 }
 
 // The front desk's composer: whatever is said there goes to its one AI.

@@ -1,4 +1,4 @@
-import type { Message, PublicAgent, SeatOwes, Task } from "@/lib/types"
+import type { Call, Message, PublicAgent, SeatOwes, Task } from "@/lib/types"
 
 type ContinueWokenReader = (seatId: string, tasks: Task[], nonRoomCallIds: string[]) => SeatOwes["woken"]
 type OwesGlobal = typeof globalThis & { __benchContinueWoken?: ContinueWokenReader }
@@ -18,15 +18,12 @@ export function registerContinueWoken(fn: ContinueWokenReader) {
 //
 // What it owes:
 //   - to-dos it owns that are 待接 or 在做 and wait on nobody else;
-//   - calls to it that failed or were cut off, with no good wake since (its
-//     next wake hands it every message it has not read, so one good wake
-//     makes up for them). A call the user stopped or took out of the queue
-//     is not owed.
-// The latest message seq by which earlier failed/cut calls to this seat have
-// already been superseded: the seat read past it (inbox/wait/wake), spoke in
-// the room after it, or had a later call reach it (started/picked/answered).
-export function settledCallSeq(seatId: string, seenSeq: number | undefined, messages: Message[]): number {
-  let maxSeq = seenSeq ?? 0
+//   - failed/cut calls until the seat actually gets those messages.
+
+// Existing seats predate message-specific receipts. Freeze their previous
+// confirmed progress once so new unrelated turns cannot settle old calls.
+export function legacySettledCallSeq(seatId: string, messages: Message[]): number {
+  let maxSeq = 0
   for (const message of messages) {
     if (message.recalled) continue
     if (message.authorId === seatId && message.seq > maxSeq) {
@@ -34,15 +31,23 @@ export function settledCallSeq(seatId: string, seenSeq: number | undefined, mess
       continue
     }
     const call = message.calls?.find((item) => item.id === seatId)
-    if (call && (call.state === "picked" || call.state === "answered" || call.state === "started") && message.seq > maxSeq) {
+    if (call && (call.state === "answered" || call.state === "silent" || (call.state === "picked" && !call.runId)) && message.seq > maxSeq) {
       maxSeq = message.seq
     }
   }
   return maxSeq
 }
 
+type LegacyDelivery = { wokeAt?: number; legacySettledSeq?: number }
+
+export function isOwedCall(message: Message, call: Call, legacy?: LegacyDelivery): boolean {
+  return (call.state === "failed" || call.state === "cut") &&
+    call.at > (legacy?.wokeAt ?? 0) && message.seq > (legacy?.legacySettledSeq ?? 0) &&
+    !message.inboxReadBy?.includes(call.id) && !message.reached?.some((seat) => seat.id === call.id)
+}
+
 export function owesOf(
-  seats: { seat: PublicAgent; wokeAt?: number; seenSeq?: number }[],
+  seats: { seat: PublicAgent; legacy?: LegacyDelivery }[],
   tasks: Task[],
   messages: Message[],
   openAsks: Message[] = [],
@@ -52,7 +57,7 @@ export function owesOf(
   for (const message of [...openAsks, ...messages]) {
     if (message.ask?.state === "open" && !message.recalled) asking.add(message.authorId)
   }
-  for (const { seat, wokeAt, seenSeq } of seats) {
+  for (const { seat, legacy } of seats) {
     if (seat.demo || seat.runId || seat.retry || seat.standby || seat.terminal || seat.queuedCount || seat.unsure !== undefined) continue
     if (seat.status === "working" || seat.status === "blocked") continue
     // It asked the user something: the next move is the user's.
@@ -61,12 +66,10 @@ export function owesOf(
     const owed = owedTasks(seat.id, tasks)
     const calls: SeatOwes["calls"] = []
     const nonRoomCallIds: string[] = []
-    const clearedSeq = settledCallSeq(seat.id, seenSeq, messages)
     for (const message of messages) {
       if (message.recalled) continue
       const call = message.calls?.find((item) => item.id === seat.id)
-      if (!call || (call.state !== "failed" && call.state !== "cut")) continue
-      if (call.at <= (wokeAt ?? 0) || message.seq <= clearedSeq) continue
+      if (!call || !isOwedCall(message, call, legacy)) continue
       calls.push({ messageId: message.id, from: message.authorName, state: call.state, at: call.at })
       if (message.authorId !== "room") nonRoomCallIds.push(message.id)
     }

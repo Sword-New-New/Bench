@@ -46,7 +46,7 @@ import {
   onCheckWanted,
   setTaskCheck,
   isStandby,
-  isWaiting,
+  readInInbox,
   clearStandby,
   markWoken,
   onMessage,
@@ -1253,7 +1253,7 @@ function run(agentId: string) {
   if (queue.retryAt && queue.pending.length === 0 && Date.now() < queue.retryAt) return
   clearRetry(queue)
 
-  const seen = catchUp(agentId, CATCH_UP_CHARS, queue.dropped ? new Set(queue.dropped) : undefined)
+  const seen = catchUp(agentId, CATCH_UP_CHARS, new Set([...(queue.dropped ?? []), ...(queue.carryIds ?? [])]))
   queue.dropped = undefined
   // Its inbox may already have shown it the mention; fall back to the queue.
   const fresh = seen.text || queue.pending.map((item: { line: string }) => item.line).join("\n\n")
@@ -1265,7 +1265,7 @@ function run(agentId: string) {
   const { command, promptFile } = buildWake(agent, introduce(agent) + wrapped.text)
   const hop = queue.hops
   const trigger = queue.trigger
-  const answering = [...(queue.carryIds ?? []), ...queue.pending.map((item) => item.id)]
+  const answering = [...new Set([...(queue.carryIds ?? []), ...queue.pending.map((item) => item.id), ...seen.replayIds])]
   queue.carryIds = undefined
   queue.pending = []
   queue.hops = 0
@@ -1422,28 +1422,25 @@ function intoTerminal(agent: NonNullable<ReturnType<typeof agentState>>, queue: 
   }
   // On its way out: it all waits for the closing, then runs the usual way.
   if ((queue.pending.length === 0 && !queue.carry) || !accepting(agent.id)) return
-  const seen = catchUp(agent.id, CATCH_UP_CHARS, queue.dropped ? new Set(queue.dropped) : undefined)
-  queue.dropped = undefined
+  const seen = catchUp(agent.id, CATCH_UP_CHARS, new Set([...(queue.dropped ?? []), ...(queue.carryIds ?? [])]))
   const fresh = seen.text || queue.pending.map((item: { line: string }) => item.line).join("\n\n")
-  const carried = queue.carry
+  const body = withCarry(queue.carry, fresh)
+  const startedLink = { agentName: agent.agentName, session: agent.session }
+  const owes = owesLine(agent.id, body)
+  const wrapped = envelope(owes ? `${body}\n\n${owes}` : body, seen.skipped, seen.summary, false, "", false, agent)
+  if (!deliver(agent.id, introduce(agent) + wrapped.text)) return
+  queue.dropped = undefined
   queue.carry = undefined
-  const body = withCarry(carried, fresh)
   clearRetry(queue)
   queue.retries = undefined
   // No wake to follow from here on: it counts as answered when the seat next
   // speaks in the room (settleCalls).
-  note([...(queue.carryIds ?? []), ...queue.pending.map((item) => item.id)], agent.id, "picked", { note: "打进了它开着的终端" })
+  note([...(queue.carryIds ?? []), ...queue.pending.map((item) => item.id), ...seen.replayIds], agent.id, "picked", { note: "打进了它开着的终端" })
   queue.carryIds = undefined
   queue.pending = []
   queue.hops = 0
   queue.trigger = undefined
   syncLane(agent.id)
-  // Typed in, there is no answer to read off stdout: it replies with bench_say.
-  // Its permission prompts show in the terminal itself, not on the page.
-  const startedLink = { agentName: agent.agentName, session: agent.session }
-  const owes = owesLine(agent.id, body)
-  const wrapped = envelope(owes ? `${body}\n\n${owes}` : body, seen.skipped, seen.summary, false, "", false, agent)
-  deliver(agent.id, introduce(agent) + wrapped.text)
   markWoken(agent.id, startedLink, wrapped.rules)
 }
 
@@ -2595,7 +2592,7 @@ export function takeQueued(by: { key?: string; agentId?: string }) {
   const droppedSet = queue.dropped ? new Set(queue.dropped) : undefined
   const text = inProject(queue.project, () => {
     const seen = catchUp(agentId, CATCH_UP_CHARS, droppedSet)
-    const ids = items.map((item: { id: string }) => item.id)
+    const ids = [...new Set([...items.map((item: { id: string }) => item.id), ...seen.replayIds])]
     markReached(ids, agentId)
     note(ids, agentId, "picked", { runId: log?.id, note: "干活中途送到" })
     queue.calls = [...(queue.calls ?? []), ...ids]
@@ -2663,7 +2660,7 @@ function wake(message: Message) {
   if (message.kind === "system" && message.mentions.length === 0) return
   // Said outside any wake (its wait loop, its terminal, its own window): what
   // it took there has its answer.
-  if (message.authorId !== "human" && message.authorId !== "room" && !message.runId) {
+  if (message.authorId !== "human" && message.authorId !== "room" && !message.runId && !message.replyTo) {
     try {
       settleCalls(message.authorId)
     } catch (error) {
@@ -2692,7 +2689,7 @@ function wake(message: Message) {
     const adapter = agent.agentName ? adapterFor(agent.agentName) : null
     const noLocalCli = Boolean(!rawAgent?.workdir && adapter && !installed(adapter.command))
     if (agent.pullOnly || noLocalCli) {
-      if (isWaiting(agent.id)) {
+      if (readInInbox(message.id, agent.id)) {
         note([message.id], agent.id, "picked", { note: "它守着房间，当场取走" })
       } else {
         if (cooled(`${agent.id}:standby`, NOTE_GAP_MS)) {
@@ -2711,7 +2708,7 @@ function wake(message: Message) {
       // Blocked in the wait now: it has the message already. Between two
       // waits, say so, or the room looks like it ignored the mention; and if
       // the loop turns out to be gone without taking it, wake it after all.
-      if (!isWaiting(agent.id)) {
+      if (!readInInbox(message.id, agent.id)) {
         if (cooled(`${agent.id}:standby`, NOTE_GAP_MS)) {
           postSystem(shortSys(`${agent.name} 正忙，消息排队等它取`))
         }
@@ -2768,8 +2765,11 @@ const STANDBY_CHECK_MS = 30_000
 function watchStandby(agentId: string, message: Message, hop: number) {
   const check = bindProject(() => {
     const agent = agentState(agentId)
-    if (agent && (agent.seenSeq ?? 0) >= message.seq) note([message.id], agentId, "picked", { from: ["held"], note: "它守着房间，自己取走了" })
-    if (!agent || (agent.seenSeq ?? 0) >= message.seq) return
+    if (!agent) return
+    if (readInInbox(message.id, agentId)) {
+      note([message.id], agentId, "picked", { from: ["held"], note: "它守着房间，自己取走了" })
+      return
+    }
     if (isStandby(agentId)) {
       setTimeout(check, STANDBY_CHECK_MS)
       return
@@ -2904,7 +2904,7 @@ function settleOpenCalls() {
   for (const project of listProjects()) {
     try {
       inProject(project.id, () => {
-        for (const { messageId, seq, call } of openCalls()) {
+        for (const { messageId, call } of openCalls()) {
           const queue = lanesMap().get(call.id)
           if (call.state === "queued") {
             if (queue?.pending.some((item) => item.id === messageId) || queue?.carryIds?.includes(messageId)) continue
@@ -2917,7 +2917,7 @@ function settleOpenCalls() {
             }
           } else if (call.state === "held") {
             const heldAgent = agentState(call.id)
-            if ((heldAgent?.seenSeq ?? 0) >= seq) {
+            if (readInInbox(messageId, call.id)) {
               note([messageId], call.id, "picked", { note: heldAgent?.pullOnly ? "已通过 MCP 取走" : "它守着房间，自己取走了" })
               continue
             }

@@ -1122,6 +1122,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       },
     })
     assert(saveAdapters.status === 200, `注册测试 adapter 失败 ${saveAdapters.data.error || saveAdapters.status}`)
+    assert(saveAdapters.data.agents.find((adapter) => adapter.name === mockCodexName)?.installed, "Codex 模拟适配器的 CODEX_BIN 前缀不应阻止房间找到 node")
 
     // 1) Controllable queue: pause -> enqueue 2 mentions -> drop 1 -> resume -> wakes with only the kept message.
     const delta = await request("/api/v1/join", {
@@ -3690,7 +3691,10 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const execSubTest = promisify(execFile)
     const pathSub = await import("node:path")
     const keyPath = process.env.BENCH_KEY_FILE || `${process.cwd()}/data/human-key`
-    for (const script of ["test-workflows.mjs", "test-workflow-engine.mjs", "test-workflow-restart.mjs"]) {
+    for (const script of [
+      "test-adapter-command.mjs", "test-call-delivery.mjs", "test-project-room.mjs", "test-task-commit.mjs", "test-deputy.mjs",
+      "test-workflows.mjs", "test-workflow-engine.mjs", "test-workflow-restart.mjs",
+    ]) {
       await execSubTest(process.execPath, [pathSub.join(process.cwd(), "scripts", script)])
     }
     await execSubTest(process.execPath, [pathSub.join(process.cwd(), "scripts/test-continue.mjs")], {
@@ -3713,12 +3717,14 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     })
   }
 
+  const beforeReset = await request(`/api/v1/room?project=${project}`)
   const cleared = await request("/api/v1/reset", {
     method: "POST",
     body: { confirm: "清空" },
   })
   assert(cleared.status === 200, "结束时清空失败")
   assert(cleared.data.agents.length === 0, "清空后还有席位")
+  assert(cleared.data.rev > beforeReset.data.rev, "清空后的快照版本必须高于清空前，已打开的页面才会接收它")
   assert(cleared.data.project.id === project, "清空的不是测试项目")
 }
 
